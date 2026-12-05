@@ -1,10 +1,11 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
-import { Activity, AlertCircle, ArrowRight, Check, ChevronDown, CircleAlert, Crosshair, Layers3, LocateFixed, MapPin, RefreshCw, Search, ShieldCheck, Satellite, Trees, Wind, Upload, MessageCircle, Send, X, Flame, Droplets, Download } from 'lucide-react';
+import { Activity, AlertCircle, ArrowRight, Check, ChevronDown, CircleAlert, Crosshair, Layers3, LocateFixed, MapPin, RefreshCw, Search, ShieldCheck, Satellite, Trees, Wind, Upload, MessageCircle, Send, X, Flame, Droplets, Download, Building2, Trophy, LayoutDashboard, Handshake, Info, Mail, UserRound } from 'lucide-react';
 import { CircleMarker, GeoJSON, MapContainer, TileLayer, Tooltip, Rectangle, useMap, useMapEvents } from 'react-leaflet';
 import type { FeatureCollection } from 'geojson';
 import { createLandReportPdf } from './land-report';
 import type { LandReportData, LandReportImage } from './land-report';
 import { countryNames as fallbackCountries } from '../config/countries';
+import { OrgPortal, type OrgPortalPage } from './org-portal';
 
 type Location = { name: string; region?: string; label: string; lat: number; lon: number; bbox: [number, number, number, number]; zoom: number };
 type Layer = 'lst' | 'ndvi' | 'ndbi' | 'truecolor';
@@ -149,7 +150,8 @@ export default function App() {
   const [location, setLocation] = useState<Location>();
   const [layer, setLayer] = useState<Layer>('ndvi');
   const [year, setYear] = useState(new Date().getUTCFullYear());
-  const [view, setView] = useState<'map' | 'predictions' | 'heatmap' | 'land' | 'waterbodies'>('map');
+  const [view, setView] = useState<'map' | 'predictions' | 'heatmap' | 'land' | 'waterbodies' | OrgPortalPage>('map');
+  const [communityMenuOpen,setCommunityMenuOpen]=useState(false);
   const [imagery, setImagery] = useState<Imagery>();
   const [busy, setBusy] = useState(true);
   const [imageryError, setImageryError] = useState('');
@@ -304,16 +306,19 @@ export default function App() {
   const localNdviSlope = plantationSuggestions?.coolingScenario?.ndviSlopeCelsius;
   const plantationCoolingRange = selectedPlantSite?.coolingRangeCelsius || (localNdviSlope !== undefined && localNdviSlope < 0 ? [Math.abs(localNdviSlope * 0.1), Math.abs(localNdviSlope * 0.2)] as [number, number] : undefined) || prediction?.plantingScenario?.coolingRangeCelsius;
   const plantedForecasts = predictionSeries?.forecasts.length ? predictionSeries.forecasts.map((row, index, rows) => ({ ...row, lstCelsius: row.lstCelsius - (plantationCoolingRange ? ((plantationCoolingRange[0] + plantationCoolingRange[1]) / 2) * ((index + 1) / rows.length) : 0) })) : undefined;
+  const portalPages: OrgPortalPage[] = ['leaderboard','dashboard','hold','sites','organization','about','contact','account'];
+  const isPortalView = portalPages.includes(view as OrgPortalPage);
+  const navigatePortal = (page: OrgPortalPage) => { setView(page); setCommunityMenuOpen(false); };
 
   return <main className="app-shell">
     <header className="topbar">
       <a className="brand" href="#"><span className="brand-mark"><img src="/netraai-logo.png" alt="" /></span><span>NETRA<span className="brand-accent">AI</span></span></a>
-      <nav className="main-nav" aria-label="Main sections"><button className={view === 'map' ? 'selected' : ''} onClick={() => setView('map')}><Layers3 size={15} /> Map</button><button className={view === 'heatmap' ? 'selected' : ''} onClick={() => setView('heatmap')}><Flame size={15} /> Heat Map</button><button className={view === 'waterbodies' ? 'selected' : ''} onClick={() => setView('waterbodies')}><Droplets size={15} /> Water Bodies</button><button className={view === 'land' ? 'selected' : ''} onClick={() => setView('land')}><Satellite size={15} /> Land Analyser</button><button className={view === 'predictions' ? 'selected' : ''} onClick={() => setView('predictions')}><Activity size={15} /> Predictions</button></nav>
-      <div className="top-actions"><span className={`data-status ${apiOnline === false ? 'offline' : ''}`}><i /> {apiOnline === false ? 'API OFFLINE' : apiOnline ? 'LIVE DATA' : 'CONNECTING'}</span><button className="icon-button" aria-label="Refresh data" onClick={() => setRefresh((n) => n + 1)}><RefreshCw size={16} /></button><div className="avatar">N</div></div>
+      <nav className="main-nav" aria-label="Main sections"><button className={view === 'map' ? 'selected' : ''} onClick={() => setView('map')}><Layers3 size={15} /> Map</button><button className={view === 'heatmap' ? 'selected' : ''} onClick={() => setView('heatmap')}><Flame size={15} /> Heat Map</button><button className={view === 'waterbodies' ? 'selected' : ''} onClick={() => setView('waterbodies')}><Droplets size={15} /> Water Bodies</button><button className={view === 'land' ? 'selected' : ''} onClick={() => setView('land')}><Satellite size={15} /> Land Analyser</button><button className={view === 'predictions' ? 'selected' : ''} onClick={() => setView('predictions')}><Activity size={15} /> Predictions</button><button className={view==='sites'?'selected':''} onClick={()=>navigatePortal('sites')}><Search size={15}/> Find Sites</button><div className="community-menu-wrap"><button className={['leaderboard','dashboard','hold','organization','about','contact','account'].includes(view)?'selected':''} onClick={()=>setCommunityMenuOpen(v=>!v)} aria-expanded={communityMenuOpen}><Building2 size={15}/> Community <ChevronDown size={12}/></button>{communityMenuOpen&&<div className="community-menu">{([{id:'leaderboard',label:'Leaderboard',Icon:Trophy},{id:'dashboard',label:'Organization dashboard',Icon:LayoutDashboard},{id:'hold',label:'Hold a planting site',Icon:MapPin},{id:'about',label:'About us',Icon:Info},{id:'contact',label:'Contact us',Icon:Mail}] as const).map(item=><button key={item.id} onClick={()=>navigatePortal(item.id)}><item.Icon size={15}/>{item.label}</button>)}</div>}</div></nav>
+      <div className="top-actions"><span className={`data-status ${apiOnline === false ? 'offline' : ''}`}><i /> {apiOnline === false ? 'API OFFLINE' : apiOnline ? 'LIVE DATA' : 'CONNECTING'}</span><button className="icon-button" aria-label="Refresh data" onClick={() => setRefresh((n) => n + 1)}><RefreshCw size={16} /></button><button className={`avatar account-avatar ${view==='account'?'active':''}`} onClick={()=>navigatePortal('account')} aria-label="Organization sign in"><UserRound size={15}/></button></div>
     </header>
 
-    <section className={`workspace ${view === 'heatmap' || view === 'waterbodies' ? 'with-insights' : 'single-sidebar'}`}>
-      <aside className="sidebar">
+    <section className={`workspace ${isPortalView?'portal-workspace':view === 'heatmap' || view === 'waterbodies' ? 'with-insights' : 'single-sidebar'}`}>
+      <aside className={`sidebar ${isPortalView?'portal-hidden-sidebar':''}`}>
         <div className="eyebrow">EXPLORE A LOCATION</div>
         <form className="search-box" onSubmit={submitSearch}><Search size={16} /><input value={query} onFocus={() => setSearchFocused(true)} onChange={(event) => { setQuery(event.target.value); setSearchError(''); }} placeholder="Search place or enter lat, lon" aria-label="Search any location" aria-autocomplete="list" /><button type="submit" aria-label="Search location" disabled={searchBusy}>{searchBusy ? <span className="small-spinner" /> : <ArrowRight size={15} />}</button></form>
         {suggestions.length > 0 && <div className="suggestions">{suggestions.map((result, index) => <button key={`${result.lat}-${result.lon}-${index}`} onClick={() => chooseLocation(result)}><MapPin size={14} /><span>{result.label}<small>{result.lat.toFixed(4)}, {result.lon.toFixed(4)}</small></span></button>)}</div>}
@@ -333,8 +338,8 @@ export default function App() {
         <div className="sidebar-footer">NETRAAI <span>LIVE SOURCES</span></div>
       </aside>
 
-      <section className="map-stage" aria-label="Satellite map">
-        {view === 'map' || view === 'heatmap' || view === 'waterbodies' ? <>
+      <section className={`map-stage ${isPortalView?'portal-map-stage':''}`} aria-label="Satellite map">
+        {isPortalView ? <OrgPortal page={view as OrgPortalPage} location={location?{name:location.name,label:location.label,lat:location.lat,lon:location.lon}:undefined} onPageChange={navigatePortal}/> : view === 'map' || view === 'heatmap' || view === 'waterbodies' ? <>
           {location && <MapContainer key={`${location.lat}-${location.lon}`} center={[location.lat, location.lon]} zoom={Math.max(location.zoom, 11)} zoomControl={false} className="map"><TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" /><FitLocation location={location} /><MapPinPicker onPick={pinLocation} />
             {view !== 'waterbodies' && imagery && <TileLayer key={`${layer}-${year}-${imagery.itemId}`} url={imagery.tiles} maxNativeZoom={14} maxZoom={19} opacity={layer === 'truecolor' ? 0.94 : 0.82} attribution={imagery.attribution} />}
             {view === 'waterbodies' && location && <Rectangle bounds={[[location.bbox[1],location.bbox[0]],[location.bbox[3],location.bbox[2]]]} pathOptions={{ color:'#428a5a',weight:1,fillColor:'#70bd72',fillOpacity:0.18 }} />}

@@ -3,8 +3,10 @@ import express from 'express';
 import cors from 'cors';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import multer from 'multer';
 import citiesConfig from '../config/cities.config.json';
 import { countryNames as fallbackCountries } from '../config/countries.ts';
+import orgRouter from './org-routes.ts';
 
 const app = express();
 const port = Number(process.env.PORT || 3001);
@@ -61,6 +63,8 @@ async function findScenes(collection: string, bbox: Box, datetime: string, limit
 app.get('/api/health', (_req, res) => res.json({ status: 'ok', asOf: new Date().toISOString() }));
 app.get('/api/default-location', (_req, res) => res.json({ name: defaultCity.name, region: defaultCity.state, label: `${defaultCity.name}, ${defaultCity.state}`,
   lon: defaultCity.center[0], lat: defaultCity.center[1], bbox: defaultCity.bbox, zoom: defaultCity.zoom }));
+
+app.use('/api', orgRouter);
 
 async function cachedLocationOptions(key: string, fetcher: () => Promise<unknown>) {
   const previous = locationOptionCache.get(key);
@@ -847,6 +851,13 @@ app.post('/api/plantation-suggestions', async (req, res) => {
     const displayAnswer = compactRoads.length ? answer : answer.replace(/(?:^|\n)\s*(?:\*\*|#{1,3})\s*Roadside options\s*(?:\*\*)?[\s\S]*?(?=\n\s*(?:\*\*|#{1,3})\s*(?:Checks|Species shortlist|Hot\/open sites)\b|$)/i, '').trim();
     res.json({ answer: displayAnswer, roadFeatureCount: compactRoads.length, roadFeatures: compactRoads.slice(0, 40), sites, coolingScenario, roadsNote, heatDrivers, coolingMeasures, source: 'OpenRouter using NetraAI Landsat/Sentinel-2/ESA WorldCover analysis and OpenStreetMap road features' });
   } catch (error) { fail(res, error); }
+});
+
+app.use((error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(error);
+  if (error instanceof multer.MulterError) return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: error.code === 'LIMIT_FILE_SIZE' ? 'Completion photo must be 6 MB or smaller.' : 'Upload one supported completion photo.' });
+  console.error('Unhandled API request error:', error instanceof Error ? error.message : 'Unknown failure');
+  return res.status(500).json({ error: 'The API could not complete this request. Check server logs and try again.' });
 });
 
 const currentModulePath = fileURLToPath(import.meta.url);
