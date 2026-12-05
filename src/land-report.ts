@@ -1,4 +1,5 @@
-import type { jsPDF } from 'jspdf';
+import { jsPDF } from 'jspdf';
+import type { jsPDF as JsPdfDocument } from 'jspdf';
 
 export type LandReportImage = { name: string; width: number; height: number; validPixels: number; vegetationPixels: number; waterPixels: number; builtPixels: number; barePixels: number; preview?: string };
 export type LandReportData = {
@@ -14,8 +15,7 @@ export type LandReportData = {
   environmentError?: string; note: string;
 };
 
-export async function createLandReportPdf(landResult: LandReportData): Promise<jsPDF> {
-  const { jsPDF } = await import('jspdf');
+export function createLandReportPdf(landResult: LandReportData): JsPdfDocument {
   const pdf = new jsPDF({ unit: 'mm', format: 'a4' }); const margin = 16; const maxWidth = 178; let y = 18;
   const heading = (text: string) => { if (y > 265) { pdf.addPage(); y = 18; } pdf.setFont('helvetica','bold'); pdf.setFontSize(12); pdf.setTextColor(26,92,69); pdf.text(text,margin,y); y += 7; pdf.setDrawColor(218,231,224); pdf.line(margin,y-3,194,y-3); };
   const line = (label: string, value: unknown) => { const text = `${label}: ${value === undefined || value === null || value === '' ? 'Not available' : String(value)}`; pdf.setFont('helvetica','normal'); pdf.setFontSize(9); pdf.setTextColor(58,72,66); const wrapped = pdf.splitTextToSize(text,maxWidth); if(y+wrapped.length*4.0>278){pdf.addPage();y=18;} pdf.text(wrapped,margin,y); y += wrapped.length*4.0+0.7; };

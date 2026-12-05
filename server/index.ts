@@ -717,18 +717,28 @@ app.post('/api/plantation-suggestions', async (req, res) => {
     .filter((zone: { highHeat?: boolean; openLandPct?: number; plantationCandidate?: boolean }) => zone.plantationCandidate || (zone.highHeat && Number(zone.openLandPct) >= 15))
     .sort((a: { plantationCandidate?: boolean; openLandPct?: number; lstCelsius?: number }, b: { plantationCandidate?: boolean; openLandPct?: number; lstCelsius?: number }) => Number(b.plantationCandidate) - Number(a.plantationCandidate) || Number(b.openLandPct || 0) - Number(a.openLandPct || 0) || Number(b.lstCelsius || 0) - Number(a.lstCelsius || 0))
     .slice(0, 24)
-    .map((zone: { lat: number; lon: number; lstCelsius?: number; ndvi?: number; openLandPct?: number; builtPixels?: number; treePixels?: number; coverPixels?: number; plantationCandidate?: boolean }, index: number) => ({
+    .map((zone: { lat: number; lon: number; lstCelsius?: number; ndvi?: number; ndbi?: number; openLandPct?: number; builtPixels?: number; treePixels?: number; coverPixels?: number; plantationCandidate?: boolean }, index: number) => {
+      const distanceMeters = (point?: { lat: number; lon: number }) => point ? Math.hypot((point.lat - zone.lat) * 111320, (point.lon - zone.lon) * 111320 * Math.cos(zone.lat * Math.PI / 180)) : Infinity;
+      const nearbyRoad = compactRoads.find((road) => distanceMeters(road.center) <= 350);
+      const nearbyIndustry = heatContextFeatures.find((item) => /industrial|factory|warehouse/i.test([item.tags?.landuse, item.tags?.building, item.tags?.industrial].join(' ')) && distanceMeters(item.center) <= 350);
+      return {
       kind: 'open-land' as const, name: `Open-land candidate ${index + 1}`, lat: zone.lat, lon: zone.lon, lstCelsius: zone.lstCelsius, ndvi: zone.ndvi, openLandPct: zone.openLandPct,
       coolingRangeCelsius: coolingRange, reason: [
         zone.plantationCandidate ? 'This cell overlaps high surface heat and low vegetation.' : 'This cell is hot and has mapped grass or bare cover.',
         zone.coverPixels && Number(zone.builtPixels) / zone.coverPixels >= 0.25 ? 'Built-up cover is substantial, so roofs and paving may store daytime heat.' : undefined,
+        zone.ndbi !== undefined && zone.ndbi > 0.1 ? 'Elevated NDBI is another built-surface heat signal.' : undefined,
         zone.ndvi !== undefined && zone.ndvi < 0.2 ? 'Sparse green cover means limited shade and evaporative cooling.' : undefined,
+        nearbyRoad ? `Mapped ${nearbyRoad.highway || 'road'} feature${nearbyRoad.name ? ` “${nearbyRoad.name}”` : ''} is within about 350 m; traffic heat is possible but traffic was not measured.` : undefined,
+        nearbyIndustry ? 'A mapped industrial or warehouse feature is within about 350 m; proximity alone does not establish it caused the heat.' : undefined,
         'The map cannot verify ownership, soil condition, or plantability; inspect on site.',
       ].filter(Boolean).join(' ')
-    }));
+    };
+    });
   const roadSites = compactRoads.filter((road) => road.center && road.highway !== 'motorway' && road.highway !== 'motorway_link')
+    .sort((a, b) => Number(b.areaHighway === 'median' || b.access === 'median' || Number.parseInt(b.lanes || '', 10) >= 4) - Number(a.areaHighway === 'median' || a.access === 'median' || Number.parseInt(a.lanes || '', 10) >= 4)
+      || Number(['trunk', 'primary', 'secondary'].includes(b.highway || '')) - Number(['trunk', 'primary', 'secondary'].includes(a.highway || '')))
     .slice(0, 24).map((road) => {
-      const medianEvidence = road.areaHighway === 'median' || road.access === 'median' || Number(road.lanes) >= 4;
+      const medianEvidence = road.areaHighway === 'median' || road.access === 'median' || Number.parseInt(road.lanes || '', 10) >= 4;
       return { kind: medianEvidence ? 'median-candidate' as const : 'roadside' as const, name: road.name, lat: road.center!.lat, lon: road.center!.lon, roadType: road.highway || road.areaHighway || road.landuse || 'mapped road', coolingRangeCelsius: coolingRange, reason: medianEvidence ? 'Mapped divided road or median-tag candidate. The imagery and road tags cannot confirm safe planting width; verify the physical median, barriers, sightlines, utilities, and road-authority approval.' : 'Mapped road corridor; a verge is not confirmed. Check ownership, right-of-way, sightlines, utilities, pedestrian clearance, drainage, and road-authority approval.' };
     });
   const sites = [...siteCandidates, ...roadSites];
