@@ -76,7 +76,7 @@ async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
   catch { throw new Error('Cannot reach the NetraAI API server. Start both app services with “npm run dev” and reload this page.'); }
   let body: ApiErrorBody & T;
   try { body = await response.json() as ApiErrorBody & T; }
-  catch { throw new Error('The API server returned an unreadable response. Restart with “npm run dev” and check the server terminal for errors.'); }
+  catch { throw new Error(response.ok ? 'The API returned an invalid response.' : `This API route is unavailable (${response.status}). Redeploy the latest NetraAI version and try again.`); }
   if (!response.ok) throw new Error(decodeEntities([body.error || body.reason, body.solution].filter(Boolean).join(' ' )) || `Request failed (${response.status})`);
   return body;
 }

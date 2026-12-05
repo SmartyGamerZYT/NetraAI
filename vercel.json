@@ -3,6 +3,9 @@
   "functions": {
     "api/[...path].ts": {
       "maxDuration": 60
+    },
+    "api/locations/*.ts": {
+      "maxDuration": 15
     }
   }
 }
