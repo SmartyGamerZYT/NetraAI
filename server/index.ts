@@ -677,9 +677,10 @@ app.post('/api/plantation-suggestions', async (req, res) => {
   const zones = Array.isArray(req.body?.zones) ? req.body.zones.slice(0, 30).filter((zone: { lat?: number; lon?: number }) => Number.isFinite(zone?.lat) && Number.isFinite(zone?.lon) && Math.abs(zone.lat!) <= 90 && Math.abs(zone.lon!) <= 180) : [];
   if (!zones.length) return res.status(400).json({ error: 'Heat-map cells are not available yet. Analyse a city first.' });
   const roadZones = zones.filter((zone: { highHeat?: boolean; openLandPct?: number }) => zone.highHeat || Number(zone.openLandPct) >= 25).slice(0, 24);
-  const zoneQueries = roadZones.map((zone: { lat: number; lon: number }) => `(way["highway"](around:350,${zone.lat},${zone.lon});way["area:highway"](around:350,${zone.lat},${zone.lon});way["landuse"="grass"](around:350,${zone.lat},${zone.lon});)`);
+  const zoneQueries = roadZones.map((zone: { lat: number; lon: number }) => `(way["highway"](around:350,${zone.lat},${zone.lon});way["area:highway"](around:350,${zone.lat},${zone.lon});way["landuse"="grass"](around:350,${zone.lat},${zone.lon});way["landuse"~"^(industrial|commercial|retail)$"](around:350,${zone.lat},${zone.lon});way["building"~"^(industrial|warehouse|factory)$"](around:350,${zone.lat},${zone.lon});)`);
   const roadQuery = `[out:json][timeout:25];${zoneQueries.join('')};out center tags;`;
   let roadFeatures: Array<{ id: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }> = [];
+  let heatContextFeatures: Array<{ id: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }> = [];
   let roadsNote = 'No OpenStreetMap roads or grassed median/verge features were returned near the selected heat cells.';
   try {
     let lastStatus = 0;
@@ -692,7 +693,8 @@ app.post('/api/plantation-suggestions', async (req, res) => {
       let body: { elements?: Array<{ id: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }>; remark?: string };
       try { body = await upstream.json() as typeof body; } catch { lastFailure = 'Invalid response from road map provider'; continue; }
       if (body.remark) { lastStatus = 400; continue; }
-      roadFeatures = (body.elements || []).filter((item) => item.center && (item.tags?.highway || item.tags?.['area:highway'] || item.tags?.landuse === 'grass'));
+      heatContextFeatures = (body.elements || []).filter((item) => item.center);
+      roadFeatures = heatContextFeatures.filter((item) => item.tags?.highway || item.tags?.['area:highway'] || item.tags?.landuse === 'grass');
       roadsNote = `OpenStreetMap features queried within about 350 m of ${roadZones.length} hot or open-land cells. This is a map-data search radius, not a verified planting setback.`;
       break;
     }
@@ -715,13 +717,39 @@ app.post('/api/plantation-suggestions', async (req, res) => {
     .filter((zone: { highHeat?: boolean; openLandPct?: number; plantationCandidate?: boolean }) => zone.plantationCandidate || (zone.highHeat && Number(zone.openLandPct) >= 15))
     .sort((a: { plantationCandidate?: boolean; openLandPct?: number; lstCelsius?: number }, b: { plantationCandidate?: boolean; openLandPct?: number; lstCelsius?: number }) => Number(b.plantationCandidate) - Number(a.plantationCandidate) || Number(b.openLandPct || 0) - Number(a.openLandPct || 0) || Number(b.lstCelsius || 0) - Number(a.lstCelsius || 0))
     .slice(0, 24)
-    .map((zone: { lat: number; lon: number; lstCelsius?: number; ndvi?: number; openLandPct?: number; plantationCandidate?: boolean }, index: number) => ({
+    .map((zone: { lat: number; lon: number; lstCelsius?: number; ndvi?: number; openLandPct?: number; builtPixels?: number; treePixels?: number; coverPixels?: number; plantationCandidate?: boolean }, index: number) => ({
       kind: 'open-land' as const, name: `Open-land candidate ${index + 1}`, lat: zone.lat, lon: zone.lon, lstCelsius: zone.lstCelsius, ndvi: zone.ndvi, openLandPct: zone.openLandPct,
-      coolingRangeCelsius: coolingRange, reason: zone.plantationCandidate ? 'Open cover overlaps a high-heat, low-vegetation cell.' : 'Hot cell with mapped open grass or bare cover; confirm access and land status.'
+      coolingRangeCelsius: coolingRange, reason: [
+        zone.plantationCandidate ? 'This cell overlaps high surface heat and low vegetation.' : 'This cell is hot and has mapped grass or bare cover.',
+        zone.coverPixels && Number(zone.builtPixels) / zone.coverPixels >= 0.25 ? 'Built-up cover is substantial, so roofs and paving may store daytime heat.' : undefined,
+        zone.ndvi !== undefined && zone.ndvi < 0.2 ? 'Sparse green cover means limited shade and evaporative cooling.' : undefined,
+        'The map cannot verify ownership, soil condition, or plantability; inspect on site.',
+      ].filter(Boolean).join(' ')
     }));
   const roadSites = compactRoads.filter((road) => road.center && road.highway !== 'motorway' && road.highway !== 'motorway_link')
-    .slice(0, 24).map((road, index) => ({ kind: 'roadside' as const, name: road.name, lat: road.center!.lat, lon: road.center!.lon, roadType: road.highway || road.areaHighway || road.landuse || 'mapped road', coolingRangeCelsius: coolingRange, reason: 'Mapped road only; roadside verge or planted median is unverified and requires authority and safety checks.' }));
+    .slice(0, 24).map((road) => {
+      const medianEvidence = road.areaHighway === 'median' || road.access === 'median' || Number(road.lanes) >= 4;
+      return { kind: medianEvidence ? 'median-candidate' as const : 'roadside' as const, name: road.name, lat: road.center!.lat, lon: road.center!.lon, roadType: road.highway || road.areaHighway || road.landuse || 'mapped road', coolingRangeCelsius: coolingRange, reason: medianEvidence ? 'Mapped divided road or median-tag candidate. The imagery and road tags cannot confirm safe planting width; verify the physical median, barriers, sightlines, utilities, and road-authority approval.' : 'Mapped road corridor; a verge is not confirmed. Check ownership, right-of-way, sightlines, utilities, pedestrian clearance, drainage, and road-authority approval.' };
+    });
   const sites = [...siteCandidates, ...roadSites];
+  const meanBuiltPct = zones.reduce((sum: number, zone: { builtPixels?: number; coverPixels?: number }) => sum + (zone.coverPixels ? Number(zone.builtPixels || 0) / zone.coverPixels * 100 : 0), 0) / Math.max(1, zones.length);
+  const meanNdvi = usableZones.length ? usableZones.reduce((sum: number, zone: { ndvi: number }) => sum + zone.ndvi, 0) / usableZones.length : undefined;
+  const industryCount = heatContextFeatures.filter((item) => /industrial|factory|warehouse/i.test([item.tags?.landuse, item.tags?.building, item.tags?.industrial].join(' '))).length;
+  const roadCount = compactRoads.filter((item) => item.highway).length;
+  const heatDrivers = [
+    ...(meanBuiltPct >= 20 ? [`Built-up surfaces occupy about ${meanBuiltPct.toFixed(0)}% of the analysed cells; roofs, asphalt, and concrete can absorb and retain daytime heat.`] : []),
+    ...(meanNdvi !== undefined && meanNdvi < 0.25 ? [`Mean NDVI is ${meanNdvi.toFixed(2)}, indicating sparse green cover in the sampled cells; limited shade and evapotranspiration can raise surface heat.`] : []),
+    ...(industryCount ? [`OpenStreetMap returned ${industryCount} nearby industrial, factory, or warehouse polygons. These are proximity clues only; the data cannot prove they cause the measured heat.`] : []),
+    ...(roadCount ? [`${roadCount} mapped road features fall near the sampled cells; paved corridors and traffic may contribute locally, but traffic volume and emissions were not measured.`] : []),
+  ];
+  if (!heatDrivers.length) heatDrivers.push('Satellite heat and vegetation data identify the hot cells, but available layers do not establish a specific cause such as factories or traffic. Review surface cover and local activity on site.');
+  const coolingMeasures = [
+    ...(meanBuiltPct >= 20 ? ['Use high-reflectance cool roofs and shaded roofs on large buildings.'] : []),
+    ...(roadCount ? ['Add shade at bus stops and pedestrian routes; consider permeable, high-albedo footpaths where drainage and access allow.'] : []),
+    'Protect existing mature trees and add connected shade around schools, clinics, markets, and transit stops.',
+    'Use permeable surfaces, rain gardens, and protected tree pits to capture stormwater for establishment irrigation.',
+    'Reduce waste heat through efficient cooling systems and avoid exhaust discharge into enclosed pedestrian spaces.',
+  ];
   const coolingScenario = { available: Boolean(coolingRange), sampleCount: usableZones.length, ndviSlopeCelsius, note: coolingRange ? `Local cross-cell association from ${usableZones.length} paired heat/NDVI cells; scenario assumes NDVI rises by 0.10–0.20 after canopy establishment. It is an indicative association, not a causal or validated forecast.` : `A local planting-temperature scenario is unavailable: ${usableZones.length} paired heat/NDVI cells or a cooling association were not sufficient.` };
   let waterAvailability: { recentRainfallMm?: number; recentSoilMoisture?: number; source: string } = { source: 'Recent water availability API data unavailable; use local rainfall, soil moisture, and irrigation checks.' };
   let climateProfile: { period: string; meanAnnualRainfallMm?: number; meanDailyHighCelsius?: number; meanDailyLowCelsius?: number; daysAbove35CPerYear?: number; monthlyRainfallMm?: number[]; source: string } = { period: 'Climate normals unavailable', source: 'Open-Meteo historical archive was unavailable; do not infer long-term climate from recent rainfall alone.' };
@@ -764,6 +792,8 @@ app.post('/api/plantation-suggestions', async (req, res) => {
     thresholds: req.body?.thresholds,
     zones: zones.map((zone: Record<string, unknown>) => ({ lat: zone.lat, lon: zone.lon, surfaceTemperatureC: zone.lstCelsius, ndvi: zone.ndvi, openGrassOrBarePct: zone.openLandPct, builtUpPixels: zone.builtPixels, plantationCandidate: zone.plantationCandidate })),
     mappedRoads: compactRoads.slice(0, 24),
+    nearbyIndustryFeatureCount: industryCount,
+    heatDrivers,
     roadSearchNote: roadsNote,
     localPlantingCoolingScenario: coolingScenario,
     waterAvailability,
@@ -771,13 +801,14 @@ app.post('/api/plantation-suggestions', async (req, res) => {
     suggestedLocations: sites.map((site: { kind: string; name: string; lat: number; lon: number; lstCelsius?: number; ndvi?: number; openLandPct?: number; roadType?: string; reason: string }) => ({ ...site, coolingRangeCelsius: coolingRange })),
   };
   try {
-    const systemPrompt = 'You are NetraAI, a concise location-aware planting advisor. Give exactly three ranked tree or large-shrub suggestions with common and scientific names. Use the supplied coordinates, five-year climate, recent rainfall/moisture, satellite heat/NDVI and open-ground data. For each species give a short heat/water fit and one size/root caution. Prefer species native to the nearest ecological region; mark uncertain native status for local verification. Never omit species names or answer only “ask a nursery”. Recent rain is not irrigation access; shallow soil moisture is not groundwater. Add up to four open-ground candidate coordinates from the supplied list. Do not write a roadside section. Do not claim land ownership, safety, plantability or cooling effects are proven. LST is daytime surface temperature, not air temperature. Any tree-cooling value is an uncertain NDVI association, not a causal forecast. Keep the complete answer under 170 words.';
+    const systemPrompt = 'You are NetraAI, a concise location-aware planting advisor. Give exactly three ranked tree or large-shrub suggestions with common and scientific names. Use the supplied coordinates, five-year climate, recent rainfall/moisture, satellite heat/NDVI and open-ground data. For each species give a short heat/water fit and one size/root caution. Prefer species native to the nearest ecological region; mark uncertain native status for local verification. Never omit species names or answer only “ask a nursery”. Recent rain is not irrigation access; shallow soil moisture is not groundwater. Briefly explain the measured/map-supported reasons hot zones may be hot (built roofs/pavement, sparse canopy, nearby roads, mapped industrial areas) and say clearly that associations/proximity are not proof that cars or factories caused the heat. Add up to four open-ground candidate coordinates from the supplied list. Do not write a roadside section. Do not claim land ownership, safety, plantability or cooling effects are proven. LST is daytime surface temperature, not air temperature. Any tree-cooling value is an uncertain NDVI association, not a causal forecast. Keep the complete answer under 170 words.';
     const compactContext = {
       location: context.location,
       climateProfile,
       waterAvailability,
       heatAndVegetation: { heatSource: context.heatSource, vegetationSource: context.vegetationSource, landCoverSource: context.landCoverSource, thresholds: context.thresholds },
       hottestCells: (context.zones as Array<Record<string, unknown>>).slice(0, 10),
+      heatDrivers,
       openGroundCandidates: sites.filter((site) => site.kind === 'open-land').slice(0, 8),
     };
     const completionMessages = (payload: unknown) => [
@@ -804,7 +835,7 @@ app.post('/api/plantation-suggestions', async (req, res) => {
     }
     if (!answer) return res.status(502).json({ error: body?.error?.message || `OpenRouter did not return text${finishReason ? ` (finish: ${finishReason})` : ''}.`, solution: finishReason === 'length' ? 'The response was truncated twice. Reduce the climate/map area or try again shortly.' : 'Retry once or choose a text chat model in OPENROUTER_MODEL.' });
     const displayAnswer = compactRoads.length ? answer : answer.replace(/(?:^|\n)\s*(?:\*\*|#{1,3})\s*Roadside options\s*(?:\*\*)?[\s\S]*?(?=\n\s*(?:\*\*|#{1,3})\s*(?:Checks|Species shortlist|Hot\/open sites)\b|$)/i, '').trim();
-    res.json({ answer: displayAnswer, roadFeatureCount: compactRoads.length, roadFeatures: compactRoads.slice(0, 40), sites, coolingScenario, roadsNote, source: 'OpenRouter using NetraAI Landsat/Sentinel-2/ESA WorldCover analysis and OpenStreetMap road features' });
+    res.json({ answer: displayAnswer, roadFeatureCount: compactRoads.length, roadFeatures: compactRoads.slice(0, 40), sites, coolingScenario, roadsNote, heatDrivers, coolingMeasures, source: 'OpenRouter using NetraAI Landsat/Sentinel-2/ESA WorldCover analysis and OpenStreetMap road features' });
   } catch (error) { fail(res, error); }
 });
 
