@@ -14,11 +14,13 @@ let geocodeQueue: Promise<void> = Promise.resolve();
 const geocodeResultCache = new Map<string, { time: number; value: unknown }>();
 const locationOptionCache = new Map<string, { time: number; value: unknown }>();
 const heatMapCache = new Map<string, { time: number; value: unknown }>();
+const waterBodyCache = new Map<string, { time: number; value: unknown }>();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
 type Box = [number, number, number, number];
 type Scene = { id: string; properties?: Record<string, unknown> };
+type RasterStatsResponse = { features?: Array<{ id?: string; properties?: { statistics?: Record<string, { mean?: number; count?: number; valid_pixels?: number; valid_percent?: number; histogram?: [number[], number[]] }> } }> };
 const defaultCity = citiesConfig.cities.find((city) => city.id === citiesConfig.defaultCityId)!;
 const fail = (res: express.Response, error: unknown) => res.status(502).json({ error: error instanceof Error ? error.message : 'Upstream data source unavailable' });
 function readBox(value: unknown): Box | undefined {
@@ -205,20 +207,35 @@ app.get('/api/heatmap', async (req, res) => {
   }
   const asFeatureCollection = { type: 'FeatureCollection', features };
   const statsRequest = async (collection: string, item: string, assets: string[], expression?: string, categorical = false) => {
-    type StatsResponse = { features?: Array<{ id?: string; properties?: { statistics?: Record<string, { mean?: number; count?: number; valid_pixels?: number; valid_percent?: number; histogram?: [number[], number[]] }> } }> };
-    const results: StatsResponse[] = []; let nextFeature = 0;
+    const results: RasterStatsResponse[] = []; const failedCells: string[] = []; let nextFeature = 0;
+    // The public raster service intermittently returns 5xx under parallel city requests.
+    // Retry a cell, then keep the other valid cells instead of failing the whole map.
     const worker = async () => { while (nextFeature < features.length) {
-      const feature = features[nextFeature++];
-      const url = new URL(`${PC_DATA}/item/statistics`); const params = new URLSearchParams({ collection, item });
-      if (expression) params.set('expression', expression);
-      if (categorical) { params.set('categorical', 'true'); for (const klass of [10, 20, 30, 40, 50, 60, 80, 90, 95, 100]) params.append('c', String(klass)); }
-      assets.forEach((asset) => params.append('assets', asset)); url.search = params.toString();
-      const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'FeatureCollection', features: [feature] }), signal: AbortSignal.timeout(60000) });
-      if (!response.ok) { const detail = (await response.text()).slice(0, 700); throw new Error(`Planetary Computer pixel statistics returned ${response.status}: ${detail}`); }
-      results.push(await response.json() as StatsResponse);
+      const feature = features[nextFeature++]; let completed = false;
+      for (let attempt = 0; attempt < 3 && !completed; attempt++) {
+        try {
+          const url = new URL(`${PC_DATA}/item/statistics`); const params = new URLSearchParams({ collection, item });
+          if (expression) params.set('expression', expression);
+          if (categorical) { params.set('categorical', 'true'); for (const klass of [10, 20, 30, 40, 50, 60, 80, 90, 95, 100]) params.append('c', String(klass)); }
+          assets.forEach((asset) => params.append('assets', asset)); url.search = params.toString();
+          const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'FeatureCollection', features: [feature] }), signal: AbortSignal.timeout(45000) });
+          if (response.ok) { results.push(await response.json() as RasterStatsResponse); completed = true; }
+          else {
+            const detail = (await response.text()).slice(0, 250);
+            if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 2) {
+              failedCells.push(String(feature.id));
+              console.warn(`Planetary Computer statistics skipped cell ${feature.id} (${response.status}): ${detail}`);
+              completed = true;
+            }
+          }
+        } catch (error) {
+          if (attempt === 2) { failedCells.push(String(feature.id)); console.warn(`Planetary Computer statistics skipped cell ${feature.id}: ${error instanceof Error ? error.message : 'upstream request failed'}`); completed = true; }
+        }
+        if (!completed) await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+      }
     } };
-    await Promise.all([worker(), worker()]);
-    return { features: results.flatMap((batch) => batch.features || []) } as StatsResponse;
+    await worker();
+    return { features: results.flatMap((batch) => batch.features || []), failedCells } as RasterStatsResponse & { failedCells: string[] };
   };
   try {
     const from = `${year}-01-01T00:00:00Z`; const to = `${year}-12-31T23:59:59Z`;
@@ -252,7 +269,10 @@ app.get('/api/heatmap', async (req, res) => {
       const tile = worldCoverItems.find((x) => { const b = x.bbox; return b && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3]; });
       if (tile) worldCoverByCell.set(cell.id, [{ item: tile.id, feature: cell }]);
     }
-    const coverResponses = await Promise.all([...new Set([...worldCoverByCell.values()].flat().map((x) => x.item))].map(async (item) => ({ item, stats: await statsRequest('esa-worldcover', item, ['map'], undefined, true) })));
+    const coverResponses = await Promise.all([...new Set([...worldCoverByCell.values()].flat().map((x) => x.item))].map(async (item) => {
+      try { return { item, stats: await statsRequest('esa-worldcover', item, ['map'], undefined, true) }; }
+      catch (error) { console.warn(`WorldCover statistics unavailable for ${item}: ${error instanceof Error ? error.message : 'upstream request failed'}`); return { item, stats: { features: [] } as RasterStatsResponse }; }
+    }));
     const coverByCell = new Map<string, Record<number, number>>();
     for (const response of coverResponses) for (const row of response.stats.features || []) {
       const histogram = row.properties?.statistics?.map_b1?.histogram; if (!histogram) continue;
@@ -265,8 +285,8 @@ app.get('/api/heatmap', async (req, res) => {
       return { ...feature, properties: { ...feature.properties, lstCelsius: temperature?.mean, lstPixelCount: temperature?.count || 0, ndvi: green?.mean, ndviPixelCount: green?.count || 0, ndbi: ndbi?.mean, ndbiPixelCount: ndbi?.count || 0, openLandPixels, openLandPct: coverPixels ? Number((openLandPixels * 100 / coverPixels).toFixed(1)) : undefined, builtPixels: cover?.[50] || 0, waterPixels: cover?.[80] || 0, treePixels: cover?.[10] || 0, coverPixels, landCoverAvailable: Boolean(cover) } };
     }).filter((feature) => Number.isFinite(feature.properties.lstCelsius) && Number.isFinite(feature.properties.ndvi));
     if (cells.length < 4) return res.status(200).json({ unavailable: true,
-      reason: `Only ${cells.length} grid cells had valid, paired temperature and vegetation pixels in ${year}.`,
-      solution: 'Try a different year or a smaller city extent with clear scenes from both satellites.',
+      reason: `Only ${cells.length} grid cells returned valid paired heat and vegetation pixels in ${year}; some raster cells may have been unavailable.`,
+      solution: 'Retry the analysis to use another request attempt, or choose a different year with clear satellite coverage.',
       landsatDate: thermalItem.properties?.datetime, sentinelDate: vegetationItem.properties?.datetime });
     const quantile = (values: number[], fraction: number) => { const sorted = [...values].sort((a, b) => a - b); const index = (sorted.length - 1) * fraction; const floor = Math.floor(index); return sorted[floor] + (sorted[Math.ceil(index)] - sorted[floor]) * (index - floor); };
     const heatThresholdCelsius = quantile(cells.map((cell) => cell.properties.lstCelsius!), 0.75);
@@ -290,10 +310,10 @@ app.get('/api/heatmap', async (req, res) => {
       openPlantingCellCount: ranked.filter((cell) => cell.properties.plantationCandidate).length,
       landsat: { itemId: thermalItem.id, acquiredAt: thermalItem.properties?.datetime, cloudCoverPct: thermalItem.properties?.['eo:cloud_cover'] },
       sentinel2: { itemId: vegetationItem.id, acquiredAt: vegetationItem.properties?.datetime, cloudCoverPct: vegetationItem.properties?.['eo:cloud_cover'] },
-      resolutionNote: 'The bounding box is divided into 4×4 cells. Every valid pixel in each cell is included in the raster statistics; cells are classified relative to this selected city extent. The box extent is geocoder-derived, not an official municipal boundary.',
-      recommendation: worldCoverItems.length ? 'Red cells combine high surface heat, low vegetation, and at least 30% grass or bare/sparse cover in ESA WorldCover 2021. They are candidate zones, not confirmed vacant or plantable parcels; verify access, ownership, utilities, soil, and current land use before planting.' : 'Temperature and vegetation were analyzed, but no land-cover tile covered this extent. Open planting parcels cannot be identified until land-cover data are available.',
-      landCoverSource: worldCoverItems.length ? 'ESA WorldCover 2021 · 10 m categorical land cover' : undefined,
-      landCoverNote: worldCoverItems.length ? 'Open land means mapped grassland or bare/sparse vegetation. WorldCover is a 2021 land-cover baseline; current site conditions must be checked on the ground.' : 'Land-cover coverage was not returned for this city extent; no open-land candidates are marked.' };
+      resolutionNote: `The bounding box is divided into 4×4 cells. Raster statistics cover valid pixels in ${cells.length} paired cells${cells.length < features.length ? `; ${features.length - cells.length} cells without paired results were skipped` : ''}. Cells are classified relative to this selected city extent. The box extent is geocoder-derived, not an official municipal boundary.`,
+      recommendation: coverByCell.size ? 'Red cells combine high surface heat, low vegetation, and mapped grass or bare/sparse cover. These are candidate zones, not verified vacant or plantable parcels; confirm access, ownership, utilities, soil, and current land use before planting.' : 'Temperature and vegetation were analyzed, but land-cover pixel statistics were unavailable. Open planting parcels cannot be identified until land-cover data are available.',
+      landCoverSource: coverByCell.size ? 'ESA WorldCover 2021 · 10 m categorical land cover' : undefined,
+      landCoverNote: coverByCell.size ? `Open land means mapped grassland or bare/sparse vegetation. WorldCover is a 2021 baseline; current conditions must be checked on the ground. Land-cover stats were available for ${coverByCell.size} cells.` : 'Land-cover pixel statistics were unavailable for this city extent; no open-land candidates are marked.' };
     heatMapCache.set(cacheKey, { time: Date.now(), value: result });
     res.set('Cache-Control', 'public, max-age=900').json(result);
   } catch (error) { fail(res, error); }
@@ -515,14 +535,44 @@ app.get('/api/land-environment', async (req, res) => {
     waterTable: groundwater });
 });
 
+app.get('/api/water-bodies', async (req, res) => {
+  const bbox=readBox(req.query.bbox); if(!bbox)return res.status(400).json({error:'Select a city with a valid map extent.'});
+  const lat=Number(req.query.lat),lon=Number(req.query.lon);if(!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)return res.status(400).json({error:'Valid city coordinates are required.'});
+  const cacheKey=`${bbox.join(',')}:${lat.toFixed(3)}:${lon.toFixed(3)}`;const cached=waterBodyCache.get(cacheKey);if(cached&&Date.now()-cached.time<15*60*1000)return res.json(cached.value);
+  const [west,south,east,north]=bbox;const box=`${south},${west},${north},${east}`;
+  const query=`[out:json][timeout:25];(way["natural"="water"](${box});way["landuse"="reservoir"](${box});way["waterway"~"river|stream|canal|riverbank|ditch"](${box});way["landuse"="residential"](${box}););out geom;`;
+  let elements:Array<{id:number;tags?:Record<string,string>;geometry?:Array<{lat:number;lon:number}>}>|undefined;let osmError='';
+  for(const endpoint of [...OVERPASS].reverse()){try{const upstream=await fetch(endpoint,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded','user-agent':'NetraAI/0.2 (urban climate research app)'},body:new URLSearchParams({data:query}),signal:AbortSignal.timeout(30000)});if(!upstream.ok){osmError=`OpenStreetMap returned ${upstream.status}`;continue;}const body=await upstream.json() as {elements?:typeof elements;remark?:string};if(body.remark){osmError='OpenStreetMap could not process this city extent';continue;}elements=body.elements||[];osmError='';break;}catch(error){osmError=error instanceof Error?error.message:'OpenStreetMap water features unavailable';}}
+  const isClosed=(points:Array<{lat:number;lon:number}>)=>points.length>=4&&points[0].lat===points.at(-1)!.lat&&points[0].lon===points.at(-1)!.lon;
+  const waterItems=(elements||[]).filter((item)=>item.geometry&&item.geometry.length>=2&&(item.tags?.natural==='water'||item.tags?.landuse==='reservoir'||Boolean(item.tags?.waterway)));
+  const waterFeatures=waterItems.map((item)=>{const points=item.geometry!;const closed=isClosed(points);return{type:'Feature',properties:{name:item.tags?.name||item.tags?.['name:en']||item.tags?.water||item.tags?.waterway||item.tags?.landuse||'Mapped water body',kind:item.tags?.waterway?'waterway':item.tags?.landuse==='reservoir'?'reservoir':item.tags?.water||'water body',osmId:item.id},geometry:closed?{type:'Polygon',coordinates:[points.map((p)=>[p.lon,p.lat])]}:{type:'LineString',coordinates:points.map((p)=>[p.lon,p.lat])}};});
+  const residential=(elements||[]).filter((item)=>item.tags?.landuse==='residential'&&item.geometry&&isClosed(item.geometry));
+  const flowUrl=new URL('https://flood-api.open-meteo.com/v1/flood');flowUrl.search=new URLSearchParams({latitude:String(lat),longitude:String(lon),daily:'river_discharge',past_days:'30',forecast_days:'7',timezone:'GMT'}).toString();
+  let riverFlow:{current?:number;forecastMax?:number;unit:string;date?:string;source:string;aboveRecentBaseline?:boolean;status?:string;baselineP90?:number}|undefined;
+  try{const upstream=await fetch(flowUrl,{signal:AbortSignal.timeout(20000)});if(upstream.ok){const data=await upstream.json() as {daily?:{time?:string[];river_discharge?:Array<number|null>};latitude?:number;longitude?:number};const times=data.daily?.time||[],values=data.daily?.river_discharge||[],today=new Date().toISOString().slice(0,10);const past=values.filter((v,i):v is number=>times[i]<today&&typeof v==='number'&&Number.isFinite(v));const future=values.filter((v,i):v is number=>times[i]>=today&&typeof v==='number'&&Number.isFinite(v));const sorted=[...past].sort((a,b)=>a-b);const p90=sorted.length?sorted[Math.floor((sorted.length-1)*.9)]:undefined;const forecastMax=future.length?Math.max(...future):undefined;const currentIndex=times.findIndex((d)=>d>=today);const current=currentIndex>=0?values[currentIndex]??undefined:past.at(-1);let status='normal';if(p90!==undefined&&p90>0&&forecastMax!==undefined&&forecastMax>p90*1.25)status='high';else if(p90!==undefined&&p90>0&&forecastMax!==undefined&&forecastMax>p90)status='watch';riverFlow={current:current===undefined?undefined:Number(current.toFixed(2)),forecastMax:forecastMax===undefined?undefined:Number(forecastMax.toFixed(2)),unit:'m³/s',date:times[currentIndex>=0?currentIndex:Math.max(0,times.length-1)],source:`Open-Meteo Flood API · GloFAS · approx. 5 km grid near ${Number(data.latitude).toFixed(3)}, ${Number(data.longitude).toFixed(3)}`,aboveRecentBaseline:status!=='normal',status,baselineP90:p90===undefined?undefined:Number(p90.toFixed(2))};}}
+  catch{riverFlow=undefined;}
+  let waterLevel:{value:number;unit:string;date?:string;station?:string;distanceKm?:number;source:string;status?:string;baselineP90?:number}|undefined;
+  if(lat>=24&&lat<=50&&lon>=-126&&lon<=-66){try{const url=new URL('https://api.waterdata.usgs.gov/ogcapi/v0/collections/latest-continuous/items');url.search=new URLSearchParams({f:'json',bbox:`${west},${south},${east},${north}`,parameter_code:'00065',limit:'100'}).toString();const r=await fetch(url,{signal:AbortSignal.timeout(20000)});if(r.ok){const body=await r.json() as {features?:Array<{properties?:Record<string,unknown>;geometry?:{coordinates?:number[]}}>};const gauges=(body.features||[]).map((f)=>({p:f.properties||{},xy:f.geometry?.coordinates||[]})).filter((f)=>f.p.monitoring_location_id&&Number.isFinite(Number(f.p.value))&&f.xy.length>=2).sort((a,b)=>Math.hypot(a.xy[0]-lon,a.xy[1]-lat)-Math.hypot(b.xy[0]-lon,b.xy[1]-lat));const gauge=gauges[0];if(gauge){const site=String(gauge.p.monitoring_location_id),dateEnd=new Date().toISOString().slice(0,10),dateStart=new Date(Date.now()-30*86400000).toISOString().slice(0,10);const dailyUrl=new URL('https://api.waterdata.usgs.gov/ogcapi/v0/collections/daily/items');dailyUrl.search=new URLSearchParams({f:'json',monitoring_location_id:site,parameter_code:'00065',statistic_id:'00003',datetime:`${dateStart}/${dateEnd}`,limit:'100'}).toString();let baseline:number[]=[];try{const dr=await fetch(dailyUrl,{signal:AbortSignal.timeout(15000)});if(dr.ok){const d=await dr.json() as {features?:Array<{properties?:{value?:string|number}}>};baseline=(d.features||[]).map((x)=>Number(x.properties?.value)).filter(Number.isFinite);}}catch{}const sorted=[...baseline].sort((a,b)=>a-b);const p90=sorted.length?sorted[Math.floor((sorted.length-1)*.9)]:undefined;const p75=sorted.length?sorted[Math.floor((sorted.length-1)*.75)]:undefined;const value=Number(gauge.p.value);const status=p90!==undefined&&value>=p90?'high':p75!==undefined&&value>=p75?'watch':'normal';waterLevel={value:Number(value.toFixed(2)),unit:String(gauge.p.unit_of_measure||''),date:String(gauge.p.time||''),station:site,distanceKm:Number((Math.hypot((gauge.xy[0]-lon)*111*Math.cos(lat*Math.PI/180),(gauge.xy[1]-lat)*111)).toFixed(1)),source:'USGS latest continuous gage height · parameter 00065',status,baselineP90:p90};}}}catch{waterLevel=undefined;}}
+  const haversine=(a:[number,number],b:[number,number])=>{const rad=Math.PI/180;const dLat=(b[1]-a[1])*rad,dLon=(b[0]-a[0])*rad;const h=Math.sin(dLat/2)**2+Math.cos(a[1]*rad)*Math.cos(b[1]*rad)*Math.sin(dLon/2)**2;return 12742000*Math.asin(Math.sqrt(h));};
+  const waterPoints=waterItems.flatMap((item)=>item.geometry||[]).filter((_,i)=>i%Math.max(1,Math.ceil(waterItems.reduce((n,item)=>n+(item.geometry?.length||0),0)/800))===0).map((p):[number,number]=>[p.lon,p.lat]);
+  const hydroHigh=waterLevel?.status==='high'||riverFlow?.status==='high';const hydroWatch=!hydroHigh&&(waterLevel?.status==='watch'||riverFlow?.status==='watch');
+  const residentialFeatures=residential.map((item)=>{const coords=item.geometry!;const ring=coords.slice(0,-1);const center:[number,number]=[ring.reduce((sum,p)=>sum+p.lon,0)/ring.length,ring.reduce((sum,p)=>sum+p.lat,0)/ring.length];const distance=waterPoints.length?Math.min(...waterPoints.map((point)=>haversine(center,point))):undefined;const nearby=distance!==undefined&&distance<=300;const risk=nearby?(hydroHigh?'high':hydroWatch?'watch':'exposure'):'none';return{type:'Feature',properties:{name:item.tags?.name||item.tags?.landuse||'Mapped residential area',distanceToWaterMeters:distance===undefined?undefined:Math.round(distance),waterloggingRisk:risk,osmId:item.id},geometry:{type:'Polygon',coordinates:[coords.map((p)=>[p.lon,p.lat])]}};});
+  const riskLevel=hydroHigh?'high':hydroWatch?'watch':waterPoints.length?'no-signal':'unavailable';
+  const riskNote=hydroHigh?'High-water signal: a nearby gauge is above its recent 30-day 90th percentile, or the local GloFAS discharge forecast is well above recent flow. Red residential polygons are within 300 m of mapped water. This is a screening alert, not an official flood warning.':hydroWatch?'Watch signal: forecast river discharge is above recent baseline or a nearby gauge is reporting, with residential exposure near mapped water. This is not an official flood warning.':waterPoints.length?'Mapped residential areas within 300 m of mapped water are shown as exposure only; no high-flow signal is available. Waterlogging cannot be confirmed without local drainage, elevation, and observed flood data.':'No mapped water features or usable hydrology signal were returned for a residential waterlogging screen.';
+  const result={available:true,waterGeojson:{type:'FeatureCollection',features:waterFeatures},residentialGeojson:{type:'FeatureCollection',features:residentialFeatures.filter((f)=>f.properties.waterloggingRisk!=='none')},waterBodyCount:waterFeatures.length,residentialAreaCount:residential.length,residentialExposureCount:residentialFeatures.filter((f)=>f.properties.waterloggingRisk!=='none').length,riskLevel,waterLevel,riverFlow,riskNote,source:`OpenStreetMap via Overpass · ${riverFlow?.source||'GloFAS flow unavailable'}${waterLevel?` · ${waterLevel.source}`:''}`,unavailable:!elements,reason:osmError||undefined};
+  waterBodyCache.set(cacheKey,{time:Date.now(),value:result});
+  res.set('Cache-Control','public, max-age=900').json(result);
+});
+
 app.get('/api/sources', (_req, res) => res.json({ sources: [
   { id: 'planetary-computer', status: 'live', supports: ['Sentinel-2 NDVI', 'Sentinel-2 NDBI', 'Sentinel-2 true color', 'Landsat surface temperature', 'historical samples for trend prediction'] },
   { id: 'esa-worldcover', status: 'live', supports: ['10 m land-cover classes for tree, grassland, built-up, bare land, and water'] },
   { id: 'soilgrids', status: 'live', supports: ['modelled soil pH, organic carbon, nitrogen, clay, and sand when mapped values exist'] },
   { id: 'open-meteo', status: 'live', supports: ['recent gridded weather and shallow soil moisture', 'Copernicus DEM elevation'] },
-  { id: 'usgs-water-data', status: 'partial', supports: ['discrete groundwater readings at reporting wells in the United States only'] },
+  { id: 'open-meteo-flood', status: 'live', supports: ['modelled GloFAS river discharge at approximately 5 km resolution; this is not a direct water-level measurement'] },
+  { id: 'usgs-water-data', status: 'partial', supports: ['nearby continuous river-gage height and groundwater readings at reporting US sites only'] },
   { id: 'openstreetmap-nominatim', status: 'live', supports: ['worldwide place and coordinate search'] },
-  { id: 'openstreetmap-overpass', status: 'live', supports: ['mapped schools', 'hospitals', 'clinics', 'community-mapped administrative boundaries'] },
+  { id: 'openstreetmap-overpass', status: 'live', supports: ['mapped water features, rivers, residential land-use, schools, hospitals, clinics, and community-mapped administrative boundaries'] },
   { id: 'nasa-appeears', status: 'not-configured', reason: 'Prediction and satellite layers use Planetary Computer directly; AppEEARS task processing is a future integration.' },
   { id: 'google-earth-engine', status: 'credentials-required', reason: 'GEE service account and processing jobs are not configured.' },
 ] }));
@@ -555,9 +605,10 @@ app.post('/api/plantation-suggestions', async (req, res) => {
   if (!apiKey) return res.status(503).json({ error: 'OpenRouter is not configured for planting suggestions.', solution: 'Add a rotated key to OPENROUTER_API_KEY in the ignored .env file and restart the API server.' });
   const bbox = readBox(req.body?.bbox);
   if (!bbox) return res.status(400).json({ error: 'A valid city heat-map extent is required.' });
-  const zones = Array.isArray(req.body?.zones) ? req.body.zones.slice(0, 12).filter((zone: { lat?: number; lon?: number }) => Number.isFinite(zone?.lat) && Number.isFinite(zone?.lon) && Math.abs(zone.lat!) <= 90 && Math.abs(zone.lon!) <= 180) : [];
+  const zones = Array.isArray(req.body?.zones) ? req.body.zones.slice(0, 30).filter((zone: { lat?: number; lon?: number }) => Number.isFinite(zone?.lat) && Number.isFinite(zone?.lon) && Math.abs(zone.lat!) <= 90 && Math.abs(zone.lon!) <= 180) : [];
   if (!zones.length) return res.status(400).json({ error: 'Heat-map cells are not available yet. Analyse a city first.' });
-  const zoneQueries = zones.map((zone: { lat: number; lon: number }) => `(way["highway"](around:350,${zone.lat},${zone.lon});way["area:highway"](around:350,${zone.lat},${zone.lon});way["landuse"="grass"](around:350,${zone.lat},${zone.lon});)`);
+  const roadZones = zones.filter((zone: { highHeat?: boolean; openLandPct?: number }) => zone.highHeat || Number(zone.openLandPct) >= 25).slice(0, 24);
+  const zoneQueries = roadZones.map((zone: { lat: number; lon: number }) => `(way["highway"](around:350,${zone.lat},${zone.lon});way["area:highway"](around:350,${zone.lat},${zone.lon});way["landuse"="grass"](around:350,${zone.lat},${zone.lon});)`);
   const roadQuery = `[out:json][timeout:25];${zoneQueries.join('')};out center tags;`;
   let roadFeatures: Array<{ id: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }> = [];
   let roadsNote = 'No OpenStreetMap roads or grassed median/verge features were returned near the selected heat cells.';
@@ -569,13 +620,50 @@ app.post('/api/plantation-suggestions', async (req, res) => {
       const body = await upstream.json() as { elements?: Array<{ id: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }>; remark?: string };
       if (body.remark) { lastStatus = 400; continue; }
       roadFeatures = (body.elements || []).filter((item) => item.center && (item.tags?.highway || item.tags?.['area:highway'] || item.tags?.landuse === 'grass'));
-      roadsNote = `OpenStreetMap features queried within about 350 m of ${zones.length} selected hot- or open-land cell centres. This is a map-data search radius, not a verified planting setback.`;
+      roadsNote = `OpenStreetMap features queried within about 350 m of ${roadZones.length} hot or open-land cells. This is a map-data search radius, not a verified planting setback.`;
       break;
     }
     if (!roadFeatures.length && lastStatus) roadsNote = `OpenStreetMap road search returned ${lastStatus}; generate suggestions again later to retry.`;
   } catch { roadsNote = 'OpenStreetMap could not be reached. Suggestions will use satellite and land-cover cells only.'; }
   const uniqueRoads = [...new Map(roadFeatures.map((road) => [road.id, road])).values()];
-  const compactRoads = uniqueRoads.slice(0, 60).map((road) => ({ name: road.tags?.name || road.tags?.ref || 'Unnamed mapped feature', highway: road.tags?.highway, areaHighway: road.tags?.['area:highway'], landuse: road.tags?.landuse, access: road.tags?.access, lanes: road.tags?.lanes, center: road.center }));
+  const compactRoads = uniqueRoads.slice(0, 100).map((road) => ({ name: road.tags?.name || road.tags?.ref || 'Unnamed mapped feature', highway: road.tags?.highway, areaHighway: road.tags?.['area:highway'], landuse: road.tags?.landuse, access: road.tags?.access, lanes: road.tags?.lanes, center: road.center }));
+  const usableZones = zones.filter((zone: { lstCelsius?: number; ndvi?: number }) => Number.isFinite(zone.lstCelsius) && Number.isFinite(zone.ndvi));
+  let ndviSlopeCelsius: number | undefined;
+  if (usableZones.length >= 8) {
+    const meanNdvi = usableZones.reduce((sum: number, zone: { ndvi: number }) => sum + zone.ndvi, 0) / usableZones.length;
+    const meanLst = usableZones.reduce((sum: number, zone: { lstCelsius: number }) => sum + zone.lstCelsius, 0) / usableZones.length;
+    const variance = usableZones.reduce((sum: number, zone: { ndvi: number }) => sum + (zone.ndvi - meanNdvi) ** 2, 0);
+    if (variance > 0.0001) ndviSlopeCelsius = usableZones.reduce((sum: number, zone: { ndvi: number; lstCelsius: number }) => sum + (zone.ndvi - meanNdvi) * (zone.lstCelsius - meanLst), 0) / variance;
+  }
+  const coolingRange: [number, number] | undefined = ndviSlopeCelsius !== undefined && ndviSlopeCelsius < 0
+    ? [Math.abs(ndviSlopeCelsius * 0.1), Math.abs(ndviSlopeCelsius * 0.2)] : undefined;
+  const siteCandidates = zones
+    .filter((zone: { highHeat?: boolean; openLandPct?: number; plantationCandidate?: boolean }) => zone.plantationCandidate || (zone.highHeat && Number(zone.openLandPct) >= 15))
+    .sort((a: { plantationCandidate?: boolean; openLandPct?: number; lstCelsius?: number }, b: { plantationCandidate?: boolean; openLandPct?: number; lstCelsius?: number }) => Number(b.plantationCandidate) - Number(a.plantationCandidate) || Number(b.openLandPct || 0) - Number(a.openLandPct || 0) || Number(b.lstCelsius || 0) - Number(a.lstCelsius || 0))
+    .slice(0, 24)
+    .map((zone: { lat: number; lon: number; lstCelsius?: number; ndvi?: number; openLandPct?: number; plantationCandidate?: boolean }, index: number) => ({
+      kind: 'open-land' as const, name: `Open-land candidate ${index + 1}`, lat: zone.lat, lon: zone.lon, lstCelsius: zone.lstCelsius, ndvi: zone.ndvi, openLandPct: zone.openLandPct,
+      coolingRangeCelsius: coolingRange, reason: zone.plantationCandidate ? 'Open cover overlaps a high-heat, low-vegetation cell.' : 'Hot cell with mapped open grass or bare cover; confirm access and land status.'
+    }));
+  const roadSites = compactRoads.filter((road) => road.center && road.highway !== 'motorway' && road.highway !== 'motorway_link')
+    .slice(0, 24).map((road, index) => ({ kind: 'roadside' as const, name: road.name, lat: road.center!.lat, lon: road.center!.lon, roadType: road.highway || road.areaHighway || road.landuse || 'mapped road', coolingRangeCelsius: coolingRange, reason: 'Mapped road only; roadside verge or planted median is unverified and requires authority and safety checks.' }));
+  const sites = [...siteCandidates, ...roadSites];
+  const coolingScenario = { available: Boolean(coolingRange), sampleCount: usableZones.length, ndviSlopeCelsius, note: coolingRange ? `Local cross-cell association from ${usableZones.length} paired heat/NDVI cells; scenario assumes NDVI rises by 0.10–0.20 after canopy establishment. It is an indicative association, not a causal or validated forecast.` : `A local planting-temperature scenario is unavailable: ${usableZones.length} paired heat/NDVI cells or a cooling association were not sufficient.` };
+  let waterAvailability: { recentRainfallMm?: number; recentSoilMoisture?: number; source: string } = { source: 'Recent water availability API data unavailable; use local rainfall, soil moisture, and irrigation checks.' };
+  const requestedCoordinates = Array.isArray(req.body?.coordinates) && req.body.coordinates.length === 2 ? req.body.coordinates.map(Number) : undefined;
+  if (requestedCoordinates?.every(Number.isFinite) && Math.abs(requestedCoordinates[0]) <= 90 && Math.abs(requestedCoordinates[1]) <= 180) {
+    try {
+      const url = new URL('https://api.open-meteo.com/v1/forecast');
+      url.search = new URLSearchParams({ latitude: String(requestedCoordinates[0]), longitude: String(requestedCoordinates[1]), daily: 'precipitation_sum', hourly: 'soil_moisture_0_to_7cm', past_days: '7', forecast_days: '1', timezone: 'UTC' }).toString();
+      const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+      if (response.ok) {
+        const data = await response.json() as { daily?: { precipitation_sum?: Array<number | null> }; hourly?: { soil_moisture_0_to_7cm?: Array<number | null> } };
+        const rain = (data.daily?.precipitation_sum || []).slice(0, 7).filter((value): value is number => Number.isFinite(value)).reduce((sum, value) => sum + value, 0);
+        const moisture = (data.hourly?.soil_moisture_0_to_7cm || []).filter((value): value is number => Number.isFinite(value)).at(-1);
+        waterAvailability = { recentRainfallMm: rain, recentSoilMoisture: moisture, source: 'Open-Meteo recent precipitation and modelled 0–7 cm soil moisture; neither verifies irrigation or groundwater access.' };
+      }
+    } catch { /* The recommendations still work with the other live data. */ }
+  }
   const context = {
     location: String(req.body?.location || 'Selected city').slice(0, 180),
     heatSource: req.body?.heatSource,
@@ -585,13 +673,16 @@ app.post('/api/plantation-suggestions', async (req, res) => {
     zones: zones.map((zone: Record<string, unknown>) => ({ lat: zone.lat, lon: zone.lon, surfaceTemperatureC: zone.lstCelsius, ndvi: zone.ndvi, openGrassOrBarePct: zone.openLandPct, builtUpPixels: zone.builtPixels, plantationCandidate: zone.plantationCandidate })),
     mappedRoads: compactRoads.slice(0, 24),
     roadSearchNote: roadsNote,
+    localPlantingCoolingScenario: coolingScenario,
+    waterAvailability,
+    suggestedLocations: sites.map((site: { kind: string; name: string; lat: number; lon: number; lstCelsius?: number; ndvi?: number; openLandPct?: number; roadType?: string; reason: string }) => ({ ...site, coolingRangeCelsius: coolingRange })),
   };
   try {
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST', headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'X-Title': 'NetraAI Heat Map Planting Suggestions' },
       body: JSON.stringify({ model: process.env.OPENROUTER_MODEL || 'openrouter/auto', temperature: 0.2, max_tokens: 1800,
         messages: [
-          { role: 'system', content: 'You are NetraAI’s urban heat and planting planner. Use only supplied satellite statistics, ESA land cover, and OpenStreetMap features. Reply in <=220 words with sections: Best open-land candidates; Roadside options; Checks before planting. Name mapped roads only when provided. If no hot cell has >=30% grass/bare land, state that imagery has no confirmed open-ground candidate and recommend a field survey. Road lines do not verify a safe verge or median. Discuss roadside/median planting only as conditional, with authority approval and checks for right-of-way, sightlines, utilities, root-space, drainage, pedestrians, and traffic safety. Never suggest planting in traveled lanes or motorway pavement. Do not claim ownership, safety, plantability, or cooling impact is proven. LST is daytime satellite land-surface temperature, not air temperature. State coverage uncertainty.' },
+          { role: 'system', content: 'You are NetraAI’s urban heat and planting planner. Use only supplied satellite statistics, ESA land cover, and OpenStreetMap features. Reply in <=260 words with sections: Best open-land candidates; Roadside options; Plant choices by heat and water; Checks before planting. Provide up to 8 distinct candidate coordinates referenced by the supplied suggestedLocations. Recommend 3 locally native tree/shrub species appropriate to the supplied heat and water context only when you can do so confidently; otherwise give plant traits and ask for a local native-plant nursery check. Explain water needs and heat tolerance for each. If no hot cell has >=30% grass/bare land, state imagery lacks a confirmed open-ground candidate and recommend field survey. Road lines do not verify a safe verge or median. Discuss roadside/median planting only conditionally, with authority approval and checks for right-of-way, sightlines, utilities, root-space, drainage, pedestrians, and traffic safety. Never suggest planting in traveled lanes or motorway pavement. Do not claim ownership, safety, plantability, or cooling impact is proven. LST is daytime satellite land-surface temperature, not air temperature. Describe the local NDVI-based cooling scenario as uncertain association, not a validated causal forecast. State coverage uncertainty.' },
           { role: 'user', content: `Create location-specific plantation suggestions from this live analysis JSON:\n${JSON.stringify(context).slice(0, 12000)}` },
         ] }), signal: AbortSignal.timeout(45000),
     });
@@ -600,8 +691,9 @@ app.post('/api/plantation-suggestions', async (req, res) => {
     const message = body.choices?.[0]?.message;
     const answer = typeof message?.content === 'string' ? message.content : Array.isArray(message?.content) ? message.content.map((part) => part.text || '').join('\n').trim() : message?.refusal;
     if (!answer) return res.status(502).json({ error: body.error?.message || `OpenRouter returned no suggestion text${body.choices?.[0]?.finish_reason ? ` (finish: ${body.choices[0].finish_reason})` : ''}.`, solution: 'Retry once or set OPENROUTER_MODEL to a chat model that returns text.' });
-    res.json({ answer, roadFeatureCount: compactRoads.length, roadFeatures: compactRoads.slice(0, 15), roadsNote, source: 'OpenRouter using NetraAI Landsat/Sentinel-2/ESA WorldCover analysis and OpenStreetMap road features' });
+    res.json({ answer, roadFeatureCount: compactRoads.length, roadFeatures: compactRoads.slice(0, 40), sites, coolingScenario, roadsNote, source: 'OpenRouter using NetraAI Landsat/Sentinel-2/ESA WorldCover analysis and OpenStreetMap road features' });
   } catch (error) { fail(res, error); }
 });
 
 app.listen(port, () => console.log(`NetraAI API listening on ${port}`));
+
