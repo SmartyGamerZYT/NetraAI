@@ -23,6 +23,8 @@
 /* View-specific panels and responsive mobile navigation */
 .workspace.single-sidebar{grid-template-columns:258px minmax(0,1fr)}
 .snapshot-note,.prediction-footnote,.prediction-sidebar p,.selector-panel .small-help,.land-page .prediction-title p,.chart-head p,.integrity-note,.recommend-card{display:none!important}
+.brand-mark{overflow:hidden;background:#eff8f4!important}.brand-mark img{display:block;width:100%;height:100%;object-fit:contain;mix-blend-mode:multiply}
+.forecast-legend{flex-wrap:wrap;gap:9px}.forecast-legend span{display:flex;align-items:center;gap:4px}.forecast-legend .observed-key{background:#258c68;margin:0}.forecast-legend .forecast-key{background:#e29338;margin:0}.forecast-legend .planted-key{background:#3974b8;margin:0}.planted-forecast-line{fill:none;stroke:#3974b8;stroke-width:2.5;stroke-dasharray:3 5}.planted-forecast-point{fill:#fff;stroke:#3974b8;stroke-width:2.5}
 .map-heading p{display:block!important;font:9px 'DM Mono',monospace;color:#74838c;margin:3px 0 0;white-space:nowrap}
 .heat-summary .planting-recommendation,.heat-summary>small{display:none}
 .insights-header .eyebrow{display:none}

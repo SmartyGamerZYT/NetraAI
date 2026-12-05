@@ -9,12 +9,14 @@ const STAC = 'https://planetarycomputer.microsoft.com/api/stac/v1';
 const PC_TILES = 'https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/{z}/{x}/{y}@1x.png';
 const PC_DATA = 'https://planetarycomputer.microsoft.com/api/data/v1';
 const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://ovp.dresel.systems/api-as/interpreter'];
+const OVERPASS_FALLBACKS = ['https://overpass.kumi.systems/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
 let lastGeocodeAt = 0;
 let geocodeQueue: Promise<void> = Promise.resolve();
 const geocodeResultCache = new Map<string, { time: number; value: unknown }>();
 const locationOptionCache = new Map<string, { time: number; value: unknown }>();
 const heatMapCache = new Map<string, { time: number; value: unknown }>();
 const waterBodyCache = new Map<string, { time: number; value: unknown }>();
+const imageryMosaicCache = new Map<string, { time: number; id: string }>();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
@@ -165,10 +167,10 @@ app.get('/api/imagery', async (req, res) => {
   const optical = layer !== 'lst';
   const collection = optical ? 'sentinel-2-l2a' : 'landsat-c2-l2';
   try {
-    const data = await findScenes(collection, bbox, `${year}-01-01T00:00:00Z/${year}-12-31T23:59:59Z`, 100, optical ? 20 : 35);
+    const data = await findScenes(collection, bbox, `${year}-01-01T00:00:00Z/${year}-12-31T23:59:59Z`, 100, optical ? 40 : 50);
     const item = data.features?.[0];
     if (!item) return res.status(404).json({ error: `No usable ${collection} scenes cover this area in ${year}. Try another year or a nearby location.` });
-    const params = new URLSearchParams({ collection, item: item.id });
+    const params = new URLSearchParams();
     let legend: { title: string; min: number; max: number; unit: string };
     if (layer === 'truecolor') params.set('assets', 'visual');
     else if (layer === 'ndvi') {
@@ -181,9 +183,22 @@ app.get('/api/imagery', async (req, res) => {
       params.set('assets', 'lwir11'); params.set('expression', '(lwir11_b1*0.00341802+149)-273.15'); params.set('rescale', '0,60'); params.set('colormap_name', 'inferno');
       legend = { title: 'Land-surface temperature', min: 0, max: 60, unit: '°C' };
     }
-    res.set('Cache-Control', 'public, max-age=900').json({ layer, collection, itemId: item.id,
+    const cacheKey = `${collection}:${bbox.join(',')}:${year}`;
+    let mosaicId = imageryMosaicCache.get(cacheKey)?.id;
+    if (!mosaicId || Date.now() - (imageryMosaicCache.get(cacheKey)?.time || 0) > 6 * 60 * 60 * 1000) {
+      try {
+        const mosaic = await fetch(`${PC_DATA}/mosaic/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ collections: [collection], bbox, datetime: `${year}-01-01T00:00:00Z/${year}-12-31T23:59:59Z`, query: { 'eo:cloud_cover': { lt: optical ? 40 : 50 } }, sortby: [{ field: 'properties.eo:cloud_cover', direction: 'asc' }, { field: 'properties.datetime', direction: 'desc' }] }), signal: AbortSignal.timeout(25000) });
+        if (mosaic.ok) { const registered = await mosaic.json() as { id?: string; searchid?: string }; mosaicId = registered.searchid || registered.id; if (mosaicId) imageryMosaicCache.set(cacheKey, { time: Date.now(), id: mosaicId }); }
+      } catch { /* Use a single valid scene as a fallback if mosaic registration is unavailable. */ }
+    }
+    const itemParams = new URLSearchParams({ collection, item: item.id }); params.forEach((value, key) => itemParams.append(key, value));
+    const mosaicParams = new URLSearchParams(params); mosaicParams.set('collection', collection);
+    const tileTemplate = mosaicId
+      ? `${PC_DATA}/mosaic/${mosaicId}/tiles/WebMercatorQuad/{z}/{x}/{y}@1x.png?${mosaicParams.toString()}`
+      : `${PC_TILES}?${itemParams.toString()}`;
+    res.set('Cache-Control', 'public, max-age=900').json({ layer, collection, itemId: mosaicId ? `mosaic:${mosaicId}` : item.id,
       acquiredAt: item.properties?.datetime ?? null, cloudCoverPct: item.properties?.['eo:cloud_cover'] ?? null,
-      tiles: `${PC_TILES}?${params.toString()}`, legend: layer === 'truecolor' ? { title: 'Sentinel-2 true color', min: 0, max: 1, unit: 'reflectance' } : legend!,
+      tiles: tileTemplate, mosaic: Boolean(mosaicId), legend: layer === 'truecolor' ? { title: 'Sentinel-2 true color', min: 0, max: 1, unit: 'reflectance' } : legend!,
       attribution: 'Microsoft Planetary Computer · Copernicus Sentinel-2 / USGS Landsat',
       note: layer === 'lst' ? 'Landsat Collection 2 Level-2 ST_B10 surface temperature during a daytime overpass.' : undefined });
   } catch (error) { fail(res, error); }
@@ -378,15 +393,16 @@ app.get('/api/prediction-series', async (req, res) => {
       } };
     await Promise.all(Array.from({ length: 5 }, () => worker())); sampled.sort((a, b) => a.date.localeCompare(b.date));
     const median = (values: number[]) => { const sorted = [...values].sort((a,b)=>a-b); const mid = Math.floor(sorted.length/2); return sorted.length % 2 ? sorted[mid] : (sorted[mid-1]+sorted[mid])/2; };
-    const grouped = new Map<string, typeof sampled>(); for (const row of sampled) { const key = row.date.slice(0,7); grouped.set(key, [...(grouped.get(key) || []), row]); }
-    const observations = unit === 'days' ? sampled : [...grouped.entries()].sort(([a],[b])=>a.localeCompare(b)).map(([month, rows]) => ({ date: `${month}-15T12:00:00Z`, lstCelsius: Number(median(rows.map((r)=>r.lstCelsius)).toFixed(2)) }));
-    if (observations.length < 3) return res.json({ available: false, unit, past, future, observations, forecasts: [], reason: `Only ${observations.length} usable ${unit === 'days' ? 'satellite acquisitions' : 'monthly satellite medians'} were found in the selected ${unit} window.`, solution: 'Expand the past window or try a nearby coordinate with more clear satellite coverage.' });
-    const normals = new Map<number, number>(); for (let month=0; month<12; month++) { const vals=observations.filter(r=>new Date(r.date).getUTCMonth()===month).map(r=>r.lstCelsius); if(vals.length) normals.set(month,median(vals)); }
+    const grouped = new Map<string, typeof sampled>(); for (const row of sampled) { const key = unit === 'years' ? row.date.slice(0,4) : row.date.slice(0,7); grouped.set(key, [...(grouped.get(key) || []), row]); }
+    const observations = unit === 'days' ? sampled : [...grouped.entries()].sort(([a],[b])=>a.localeCompare(b)).map(([period, rows]) => ({ date: unit === 'years' ? `${period}-07-01T12:00:00Z` : `${period}-15T12:00:00Z`, lstCelsius: Number(median(rows.map((r)=>r.lstCelsius)).toFixed(2)) }));
+    if (observations.length < 3) return res.json({ available: false, unit, past, future, observations, forecasts: [], reason: `Only ${observations.length} usable ${unit === 'days' ? 'satellite acquisitions' : unit === 'years' ? 'annual satellite medians' : 'monthly satellite medians'} were found in the selected ${unit} window.`, solution: 'Expand the past window or try a nearby coordinate with more clear satellite coverage.' });
+    const normals = new Map<number, number>(); if (unit === 'months') for (let month=0; month<12; month++) { const vals=observations.filter(r=>new Date(r.date).getUTCMonth()===month).map(r=>r.lstCelsius); if(vals.length) normals.set(month,median(vals)); }
     const xs = observations.map((row) => new Date(row.date).getTime() / (dayMs * 365.25)); const meanX=xs.reduce((a,b)=>a+b,0)/xs.length;
     const baseline=observations.map((row)=>unit==='days'?row.lstCelsius:row.lstCelsius-(normals.get(new Date(row.date).getUTCMonth()) ?? 0)); const meanY=baseline.reduce((a,b)=>a+b,0)/baseline.length;
     const denominator=xs.reduce((s,x)=>s+(x-meanX)**2,0); const slope=denominator>0?xs.reduce((s,x,i)=>s+(x-meanX)*(baseline[i]-meanY),0)/denominator:0; const intercept=meanY-slope*meanX;
-    const futureDays = unit === 'days' ? future : unit === 'months' ? future * 30.4375 : future * 365.25; const forecasts = Array.from({ length: 5 }, (_, i) => { const date = new Date(now.getTime() + futureDays * dayMs * (i + 1) / 5); const anomaly=intercept+slope*(date.getTime()/(dayMs*365.25)); const seasonal=unit==='days'?0:(normals.get(date.getUTCMonth())??meanY); return { date: date.toISOString(), lstCelsius: Number(Math.max(-10, Math.min(65, seasonal+anomaly)).toFixed(1)) }; });
-    res.json({ available: true, unit, past, future, observations, rawSceneCount: sampled.length, forecasts, trendCelsiusPerYear: Number(slope.toFixed(3)), source: 'Microsoft Planetary Computer · USGS Landsat Collection 2 Level-2', caveat: `Observed points are ${unit === 'days' ? 'individual clear-sky Landsat acquisitions' : 'monthly median Landsat temperatures'}; monthly/yearly views adjust the fitted trend for recurring calendar-month temperature patterns. The 30-day/11-km climate context is separate. Future values are exploratory trend extrapolations, not weather forecasts; short windows are especially uncertain.` });
+    const forecastCount = unit === 'years' ? Math.min(future, 5) : 5;
+    const futureDays = unit === 'days' ? future : unit === 'months' ? future * 30.4375 : future * 365.25; const forecasts = Array.from({ length: forecastCount }, (_, i) => { const date = unit === 'years' ? new Date(Date.UTC(now.getUTCFullYear() + i + 1, 6, 1, 12)) : new Date(now.getTime() + futureDays * dayMs * (i + 1) / forecastCount); const anomaly=intercept+slope*(date.getTime()/(dayMs*365.25)); const seasonal=unit==='months'?(normals.get(date.getUTCMonth())??meanY):0; return { date: date.toISOString(), lstCelsius: Number(Math.max(-10, Math.min(65, seasonal+anomaly)).toFixed(1)) }; });
+    res.json({ available: true, unit, past, future, observations, rawSceneCount: sampled.length, forecasts, trendCelsiusPerYear: Number(slope.toFixed(3)), source: 'Microsoft Planetary Computer · USGS Landsat Collection 2 Level-2', caveat: `Observed points are ${unit === 'days' ? 'individual clear-sky Landsat acquisitions' : unit === 'years' ? 'annual median Landsat temperatures' : 'monthly median Landsat temperatures'}; yearly trends are fitted to annual medians so seasonal swings cannot become false year-to-year drops. Future values are exploratory trend extrapolations, not weather forecasts; short windows are especially uncertain.` });
   } catch (error) { fail(res, error); }
 });
 
@@ -455,6 +471,20 @@ app.get('/api/prediction', async (req, res) => {
       const green = vegetation.find((row) => row.year === temperature.year);
       return green ? [{ year: temperature.year, lstCelsius: temperature.lstCelsius, ndvi: green.ndvi, lstDate: temperature.date, ndviDate: green.date }] : [];
     });
+    let plantingScenario: { available: boolean; coolingRangeCelsius?: [number, number]; matchedYears: number; note: string } = { available: false, matchedYears: paired.length, note: 'A local tree scenario needs at least four matched same-season temperature and NDVI years with enough NDVI variation.' };
+    if (paired.length >= 4) {
+      const ndviMean = paired.reduce((sum, row) => sum + row.ndvi, 0) / paired.length;
+      const lstMean = paired.reduce((sum, row) => sum + row.lstCelsius, 0) / paired.length;
+      const ndviVariance = paired.reduce((sum, row) => sum + (row.ndvi - ndviMean) ** 2, 0);
+      if (ndviVariance > 0.0001) {
+        const covariance = paired.reduce((sum, row) => sum + (row.ndvi - ndviMean) * (row.lstCelsius - lstMean), 0);
+        const associationSlope = covariance / ndviVariance;
+        if (associationSlope < 0) {
+          const low = Math.abs(associationSlope * 0.1); const high = Math.abs(associationSlope * 0.2);
+          plantingScenario = { available: true, coolingRangeCelsius: [Number(low.toFixed(2)), Number(high.toFixed(2))], matchedYears: paired.length, note: `Indicative same-season association from ${paired.length} matched local Landsat/NDVI years for a +0.10 to +0.20 NDVI scenario; this is not a causal or validated tree-cooling forecast.` };
+        } else plantingScenario = { available: false, matchedYears: paired.length, note: 'Matched local satellite history did not show a negative heat/NDVI association, so a cooling value is not inferred.' };
+      }
+    }
     let heatGreenAnalysis: Record<string, unknown>;
     if (paired.length < 3) {
       heatGreenAnalysis = { available: false, reason: `Only ${paired.length} years have both valid temperature and NDVI samples at this coordinate; at least 3 paired years are needed to compare local heat and vegetation.`, solution: 'Try a nearby pin with clear coverage in both satellites, or rerun after the next satellite pass.', pairedYears: paired.length };
@@ -472,7 +502,7 @@ app.get('/api/prediction', async (req, res) => {
             : vegetationDeficit ? 'Vegetation is below this point’s historical median, but the temperature sample is not above its local heat threshold. Check nearby shade and land-use before prioritizing.'
               : 'The latest paired observation does not meet this point’s historical heat and vegetation-deficit criteria.' };
     }
-    res.json({ available: true, model: 'Ordinary least-squares linear trend on observed same-month Landsat surface temperature', slopeCelsiusPerYear: Number(slope.toFixed(2)), meanAbsoluteResidualCelsius: Number(meanAbsoluteResidual.toFixed(2)), predictions, observations, vegetation, heatGreenAnalysis, source: 'Microsoft Planetary Computer · USGS Landsat Collection 2 Level-2 · Copernicus Sentinel-2 L2A', caveat: 'Trend extrapolation, not a weather forecast. It uses clear satellite samples at one coordinate in the current calendar month; seasonal variability and future land-use changes are not modeled. The displayed trend range is ±2× historical mean absolute residual (minimum ±1°C), not a statistical confidence interval. Heat and green comparisons use the coordinate’s own historical baseline, not a citywide comparison.' });
+    res.json({ available: true, model: 'Ordinary least-squares linear trend on observed same-month Landsat surface temperature', slopeCelsiusPerYear: Number(slope.toFixed(2)), meanAbsoluteResidualCelsius: Number(meanAbsoluteResidual.toFixed(2)), predictions, observations, vegetation, heatGreenAnalysis, plantingScenario, source: 'Microsoft Planetary Computer · USGS Landsat Collection 2 Level-2 · Copernicus Sentinel-2 L2A', caveat: 'Trend extrapolation, not a weather forecast. It uses clear satellite samples at one coordinate in the current calendar month; seasonal variability and future land-use changes are not modeled. The displayed trend range is ±2× historical mean absolute residual (minimum ±1°C), not a statistical confidence interval. Heat and green comparisons use the coordinate’s own historical baseline, not a citywide comparison.' });
   } catch (error) { fail(res, error); }
 });
 
@@ -584,17 +614,52 @@ app.post('/api/chat', async (req, res) => {
   if (messages.length === 0 || messages.some((message: { role?: string; content?: string }) => !['user', 'assistant'].includes(String(message.role)) || typeof message.content !== 'string' || message.content.length > 2000)) {
     return res.status(400).json({ error: 'Send up to 12 chat messages, each no longer than 2,000 characters.' });
   }
-  const context = typeof req.body?.context === 'object' && req.body.context ? JSON.stringify(req.body.context).slice(0, 5000) : '{}';
+  const appContext = typeof req.body?.context === 'object' && req.body.context ? req.body.context as { location?: string; coordinates?: [number, number] } : {};
+  const lastUserQuestion = [...messages].reverse().find((message: { role?: string }) => message.role === 'user')?.content || '';
+  const weatherQuestion = /\b(weather|temperature|temp\b|forecast|rainfall|rain|humidity|wind speed)\b/i.test(lastUserQuestion);
+  let placeQuery = '';
+  if (weatherQuestion) {
+    const placeMatch = lastUserQuestion.match(/\b(?:in|at|for|of)\s+(.+?)[?.!,]*$/i);
+    const afterWeatherWord = lastUserQuestion.match(/\b(?:weather|temperature|temp|forecast)\s+(?:(?:in|at|for|of)\s+)?([a-z][a-z .'-]{1,70})/i);
+    placeQuery = (placeMatch?.[1] || afterWeatherWord?.[1] || '').replace(/\b(right now|currently|today|tomorrow|this week|please|now)\b.*$/i, '').trim();
+    if (/^(here|there|my area|current location|this app|netraai)$/i.test(placeQuery)) placeQuery = '';
+  }
+  let weatherContext: Record<string, unknown> | undefined;
+  try {
+    let coordinates = placeQuery ? undefined : Array.isArray(appContext.coordinates) && appContext.coordinates.length === 2 && appContext.coordinates.every(Number.isFinite) ? appContext.coordinates : undefined;
+    let placeLabel = appContext.location || 'selected map pin';
+    if (placeQuery.length >= 2) {
+      await waitForGeocoder();
+      const geocodeUrl = new URL('https://nominatim.openstreetmap.org/search');
+      geocodeUrl.search = new URLSearchParams({ q: placeQuery.slice(0, 100), format: 'jsonv2', limit: '1' }).toString();
+      const geocodeResponse = await fetch(geocodeUrl, { headers: { 'user-agent': 'NetraAI/0.3 (urban climate research app)', accept: 'application/json' }, signal: AbortSignal.timeout(10000) });
+      if (geocodeResponse.ok) {
+        const hits = await geocodeResponse.json() as Array<{ lat: string; lon: string; display_name: string }>;
+        if (hits[0]) { coordinates = [Number(hits[0].lat), Number(hits[0].lon)]; placeLabel = hits[0].display_name; }
+      }
+    }
+    if (weatherQuestion && coordinates?.every(Number.isFinite)) {
+      const weatherUrl = new URL('https://api.open-meteo.com/v1/forecast');
+      weatherUrl.search = new URLSearchParams({ latitude: String(coordinates[0]), longitude: String(coordinates[1]), current: 'temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,wind_speed_10m,weather_code', timezone: 'auto' }).toString();
+      const weatherResponse = await fetch(weatherUrl, { signal: AbortSignal.timeout(12000) });
+      if (weatherResponse.ok) { const weather = await weatherResponse.json() as { current?: Record<string, unknown>; current_units?: Record<string, string>; timezone?: string }; weatherContext = { place: placeLabel, coordinates, currentModelledWeather: weather.current, units: weather.current_units, timezone: weather.timezone, source: 'Open-Meteo current model estimate; not a local station observation.' }; }
+    }
+  } catch { /* The assistant can still answer from the selected map context when weather lookup fails. */ }
+  const context = JSON.stringify({ app: appContext, requestedPlaceWeather: weatherContext }).slice(0, 5000);
   try {
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST', headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'X-Title': 'NetraAI Urban Climate Assistant' },
-      body: JSON.stringify({ model: process.env.OPENROUTER_MODEL || 'openrouter/auto', temperature: 0.25, max_tokens: 650,
-        messages: [{ role: 'system', content: `You are the NetraAI assistant for satellite urban heat analysis. Explain NDVI, land-surface temperature, raster coverage, and the app’s outputs in clear language. Use the supplied live context only for location-specific claims. Do not invent measurements, public land ownership, planting suitability, or forecasts. Distinguish satellite land-surface temperature from air temperature. If data are missing, state why and suggest a practical next step. Context: ${context}` }, ...messages] }),
+      body: JSON.stringify({ model: process.env.OPENROUTER_MODEL || 'openrouter/auto', temperature: 0.45, max_tokens: 1200,
+        messages: [{ role: 'system', content: `You are NetraAI, a helpful general-purpose conversational assistant inside an urban climate application. Answer the user’s question directly across ordinary topics; do not refuse just because a question is not about NetraAI. For a weather question, answer for the specifically requested city using requestedPlaceWeather when present; otherwise use the selected map pin's coordinates from app context. Never substitute the map pin for a named city. State temperatures as Open-Meteo modelled current estimates, with units and the place; never call them verified station readings. If live weather lookup failed, say so and give a useful next step. For NetraAI, satellite, mapping, ecology, or location-specific questions, use supplied live context and distinguish measurements from estimates. Never invent live measurements, public land ownership, or verified planting suitability. Explain technical topics in plain language and ask a brief follow-up only when needed. For medical, legal, financial, or current-event questions, give careful general information and say when current/local professional sources should be checked. Current app context: ${context}` }, ...messages] }),
       signal: AbortSignal.timeout(45000),
     });
-    if (!response.ok) return res.status(502).json({ error: `OpenRouter returned ${response.status}.`, solution: response.status === 401 || response.status === 402 ? 'Check that the rotated key is valid and has available credits.' : 'Check the selected model or retry in a minute.' });
-    const body = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
-    const answer = body.choices?.[0]?.message?.content;
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({})) as { error?: { message?: string } };
+      return res.status(502).json({ error: `OpenRouter returned ${response.status}${detail.error?.message ? `: ${detail.error.message}` : ''}.`, solution: response.status === 401 || response.status === 402 ? 'Check that OPENROUTER_API_KEY is valid and has available credits.' : 'Check OPENROUTER_MODEL or retry in a minute.' });
+    }
+    const body = await response.json() as { choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }> };
+    const content = body.choices?.[0]?.message?.content;
+    const answer = typeof content === 'string' ? content : Array.isArray(content) ? content.map((part) => part.text || '').join('\n').trim() : undefined;
     if (!answer) return res.status(502).json({ error: 'The chatbot model returned no text. Try again.' });
     res.json({ answer });
   } catch (error) { fail(res, error); }
@@ -614,17 +679,22 @@ app.post('/api/plantation-suggestions', async (req, res) => {
   let roadsNote = 'No OpenStreetMap roads or grassed median/verge features were returned near the selected heat cells.';
   try {
     let lastStatus = 0;
-    for (const endpoint of OVERPASS) {
-      const upstream = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'NetraAI/0.2 (urban climate research app)' }, body: new URLSearchParams({ data: roadQuery }), signal: AbortSignal.timeout(30000) });
+    let lastFailure = '';
+    for (const endpoint of [...OVERPASS, ...OVERPASS_FALLBACKS]) {
+      let upstream: Response;
+      try { upstream = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'NetraAI/0.2 (urban climate research app)' }, body: new URLSearchParams({ data: roadQuery }), signal: AbortSignal.timeout(9000) }); }
+      catch (error) { lastFailure = error instanceof Error ? error.message : 'Connection failed'; continue; }
       if (!upstream.ok) { lastStatus = upstream.status; continue; }
-      const body = await upstream.json() as { elements?: Array<{ id: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }>; remark?: string };
+      let body: { elements?: Array<{ id: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }>; remark?: string };
+      try { body = await upstream.json() as typeof body; } catch { lastFailure = 'Invalid response from road map provider'; continue; }
       if (body.remark) { lastStatus = 400; continue; }
       roadFeatures = (body.elements || []).filter((item) => item.center && (item.tags?.highway || item.tags?.['area:highway'] || item.tags?.landuse === 'grass'));
       roadsNote = `OpenStreetMap features queried within about 350 m of ${roadZones.length} hot or open-land cells. This is a map-data search radius, not a verified planting setback.`;
       break;
     }
-    if (!roadFeatures.length && lastStatus) roadsNote = `OpenStreetMap road search returned ${lastStatus}; generate suggestions again later to retry.`;
-  } catch { roadsNote = 'OpenStreetMap could not be reached. Suggestions will use satellite and land-cover cells only.'; }
+    if (!roadFeatures.length && lastStatus) roadsNote = `Road map lookup returned ${lastStatus} or no matching mapped road segments. No roadside location is confirmed in this result.`;
+    else if (!roadFeatures.length && lastFailure) roadsNote = `Road map providers could not be reached (${lastFailure}). No roadside location is confirmed in this result; open-land candidates are independent of the road lookup.`;
+  } catch { roadsNote = 'Road map providers could not be reached. No roadside location is confirmed in this result; open-land candidates are independent of the road lookup.'; }
   const uniqueRoads = [...new Map(roadFeatures.map((road) => [road.id, road])).values()];
   const compactRoads = uniqueRoads.slice(0, 100).map((road) => ({ name: road.tags?.name || road.tags?.ref || 'Unnamed mapped feature', highway: road.tags?.highway, areaHighway: road.tags?.['area:highway'], landuse: road.tags?.landuse, access: road.tags?.access, lanes: road.tags?.lanes, center: road.center }));
   const usableZones = zones.filter((zone: { lstCelsius?: number; ndvi?: number }) => Number.isFinite(zone.lstCelsius) && Number.isFinite(zone.ndvi));
@@ -697,20 +767,40 @@ app.post('/api/plantation-suggestions', async (req, res) => {
     suggestedLocations: sites.map((site: { kind: string; name: string; lat: number; lon: number; lstCelsius?: number; ndvi?: number; openLandPct?: number; roadType?: string; reason: string }) => ({ ...site, coolingRangeCelsius: coolingRange })),
   };
   try {
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST', headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'X-Title': 'NetraAI Heat Map Planting Suggestions' },
-      body: JSON.stringify({ model: process.env.OPENROUTER_MODEL || 'openrouter/auto', temperature: 0.2, max_tokens: 1800,
-        messages: [
-          { role: 'system', content: 'You are NetraAI’s location-specific urban planting planner. Reply in <=260 words with sections: Hot/open sites; Species shortlist; Roadside options; Checks. You MUST give three concrete tree or large shrub options with common and scientific names, ranked for the selected coordinates. Base the fit on the supplied five-year temperature and rainfall profile, rainfall seasonality, recent rainfall, modelled shallow soil moisture, satellite daytime land-surface temperature, NDVI, open-land cover, and any soil/elevation data supplied. Never answer only “ask a nursery” or replace species names with generic traits. Prefer species native to or documented in the nearest ecological region; state nativeness confidence and mark uncertain choices as regionally suitable candidates requiring local native-status verification. For each species explain heat fit, drought and mature water needs, establishment watering, mature height/spread, root/utility or pavement cautions, and why it fits or does not fit this exact climate. If local climate or soil inputs are missing, name the species shortlist anyway, say which factor is unverified, and lower confidence. Recent rainfall is not irrigation access; modelled 0–7 cm soil moisture is not groundwater or root-zone water. Do not describe either as verified water availability. Give up to 8 distinct open-land candidate coordinates from suggestedLocations. If no hot cell has >=30% grass/bare land, say imagery did not confirm a sufficiently open site. Road lines do not verify a safe verge or median. Discuss roadside planting only conditionally, with authority approval and checks for right-of-way, sightlines, utilities, root-space, drainage, pedestrians, and traffic safety. Never suggest planting in traveled lanes or motorway pavement. Do not claim ownership, safety, plantability, or cooling impact is proven. LST is daytime satellite land-surface temperature, not air temperature. Describe any local NDVI-based cooling scenario as uncertain association, not a validated causal forecast. State coverage uncertainty.' },
-          { role: 'user', content: `Create location-specific plantation suggestions from this live analysis JSON:\n${JSON.stringify(context).slice(0, 12000)}` },
-        ] }), signal: AbortSignal.timeout(45000),
-    });
-    if (!response.ok) return res.status(502).json({ error: `OpenRouter returned ${response.status}.`, solution: response.status === 401 || response.status === 402 ? 'Check that the rotated key is valid and has available credits.' : 'Check the selected model or retry in a minute.' });
-    const body = await response.json() as { choices?: Array<{ finish_reason?: string; message?: { content?: string | Array<{ type?: string; text?: string }>; refusal?: string } }>; error?: { message?: string; code?: number } };
-    const message = body.choices?.[0]?.message;
-    const answer = typeof message?.content === 'string' ? message.content : Array.isArray(message?.content) ? message.content.map((part) => part.text || '').join('\n').trim() : message?.refusal;
-    if (!answer) return res.status(502).json({ error: body.error?.message || `OpenRouter returned no suggestion text${body.choices?.[0]?.finish_reason ? ` (finish: ${body.choices[0].finish_reason})` : ''}.`, solution: 'Retry once or set OPENROUTER_MODEL to a chat model that returns text.' });
-    res.json({ answer, roadFeatureCount: compactRoads.length, roadFeatures: compactRoads.slice(0, 40), sites, coolingScenario, roadsNote, source: 'OpenRouter using NetraAI Landsat/Sentinel-2/ESA WorldCover analysis and OpenStreetMap road features' });
+    const systemPrompt = 'You are NetraAI, a concise location-aware planting advisor. Give exactly three ranked tree or large-shrub suggestions with common and scientific names. Use the supplied coordinates, five-year climate, recent rainfall/moisture, satellite heat/NDVI and open-ground data. For each species give a short heat/water fit and one size/root caution. Prefer species native to the nearest ecological region; mark uncertain native status for local verification. Never omit species names or answer only “ask a nursery”. Recent rain is not irrigation access; shallow soil moisture is not groundwater. Add up to four open-ground candidate coordinates from the supplied list. Do not write a roadside section. Do not claim land ownership, safety, plantability or cooling effects are proven. LST is daytime surface temperature, not air temperature. Any tree-cooling value is an uncertain NDVI association, not a causal forecast. Keep the complete answer under 170 words.';
+    const compactContext = {
+      location: context.location,
+      climateProfile,
+      waterAvailability,
+      heatAndVegetation: { heatSource: context.heatSource, vegetationSource: context.vegetationSource, landCoverSource: context.landCoverSource, thresholds: context.thresholds },
+      hottestCells: (context.zones as Array<Record<string, unknown>>).slice(0, 10),
+      openGroundCandidates: sites.filter((site) => site.kind === 'open-land').slice(0, 8),
+    };
+    const completionMessages = (payload: unknown) => [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: `Return the three species and brief site guidance using only this live JSON:\n${JSON.stringify(payload)}` },
+    ];
+    type PlantCompletion = { choices?: Array<{ finish_reason?: string; message?: { content?: string | Array<{ type?: string; text?: string }>; refusal?: string } }>; error?: { message?: string; code?: number } };
+    let body: PlantCompletion | undefined;
+    let answer: string | undefined;
+    let finishReason = '';
+    for (let attempt = 0; attempt < 2 && !answer; attempt++) {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST', headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'X-Title': 'NetraAI Heat Map Planting Suggestions' },
+        body: JSON.stringify({ model: process.env.OPENROUTER_MODEL || 'openrouter/auto', temperature: attempt ? 0.1 : 0.2, max_tokens: attempt ? 3000 : 2400, reasoning_effort: 'low', provider: { allow_fallbacks: true }, messages: completionMessages(attempt ? compactContext : { ...context, zones: (context.zones as unknown[]).slice(0, 12), mappedRoads: undefined, suggestedLocations: sites.filter((site) => site.kind === 'open-land').slice(0, 8) }) }),
+        signal: AbortSignal.timeout(45000),
+      });
+      if (!response.ok) return res.status(502).json({ error: `OpenRouter returned ${response.status}.`, solution: response.status === 401 || response.status === 402 ? 'Check that OPENROUTER_API_KEY is valid and has available credits.' : 'Check the selected model or retry in a minute.' });
+      body = await response.json() as PlantCompletion;
+      const message = body.choices?.[0]?.message;
+      const content = typeof message?.content === 'string' ? message.content : Array.isArray(message?.content) ? message.content.map((part) => part.text || '').join('\n').trim() : message?.refusal;
+      answer = content?.trim() || undefined;
+      finishReason = body.choices?.[0]?.finish_reason || '';
+      if (!answer && finishReason !== 'length') break;
+    }
+    if (!answer) return res.status(502).json({ error: body?.error?.message || `OpenRouter did not return text${finishReason ? ` (finish: ${finishReason})` : ''}.`, solution: finishReason === 'length' ? 'The response was truncated twice. Reduce the climate/map area or try again shortly.' : 'Retry once or choose a text chat model in OPENROUTER_MODEL.' });
+    const displayAnswer = compactRoads.length ? answer : answer.replace(/(?:^|\n)\s*(?:\*\*|#{1,3})\s*Roadside options\s*(?:\*\*)?[\s\S]*?(?=\n\s*(?:\*\*|#{1,3})\s*(?:Checks|Species shortlist|Hot\/open sites)\b|$)/i, '').trim();
+    res.json({ answer: displayAnswer, roadFeatureCount: compactRoads.length, roadFeatures: compactRoads.slice(0, 40), sites, coolingScenario, roadsNote, source: 'OpenRouter using NetraAI Landsat/Sentinel-2/ESA WorldCover analysis and OpenStreetMap road features' });
   } catch (error) { fail(res, error); }
 });
 
