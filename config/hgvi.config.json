@@ -1,0 +1,62 @@
+{
+  "version": "1.0.0",
+  "description": "Config-driven HGVI weights, normalization bounds, urban-forestry cooling coefficients, and regional electricity tariffs. Editable per city without code changes.",
+  "defaultWeights": {
+    "lst": 0.25,
+    "ndvi": 0.25,
+    "ndbi": 0.25,
+    "populationDensity": 0.25
+  },
+  "normalizationBounds": {
+    "lstCelsius": { "min": 24, "max": 48 },
+    "ndvi": { "min": -0.1, "max": 0.75 },
+    "ndbi": { "min": -0.35, "max": 0.45 },
+    "populationDensityPerKm2": { "min": 2000, "max": 45000 }
+  },
+  "diurnalNighttimePenaltyWeight": 0.15,
+  "severityThresholds": {
+    "critical": 75,
+    "high": 58,
+    "moderate": 40
+  },
+  "forestryNorms": {
+    "largeCanopySpacingMeters": 7,
+    "mediumCanopySpacingMeters": 5,
+    "roadsideMedianSpacingMeters": 3.5,
+    "saplingCostInr": 650,
+    "threeYearMaintenanceCostInrPerSapling": 1400
+  },
+  "coolingModel": {
+    "maxCanopyCoolingCelsius": 2.6,
+    "coolPavementBonusCelsius": 0.55,
+    "greenRoofBonusCelsius": 0.45,
+    "milestoneCanopyFraction": {
+      "year3": 0.35,
+      "year5": 0.65,
+      "year10": 1.0
+    },
+    "kwhSavedPerCelsiusPerBuildingYear": 142
+  },
+  "cityOverrides": {
+    "bengaluru": {
+      "electricityTariffInrPerKwh": 7.8,
+      "weights": { "lst": 0.3, "ndvi": 0.25, "ndbi": 0.25, "populationDensity": 0.2 }
+    },
+    "delhi": {
+      "electricityTariffInrPerKwh": 8.0,
+      "normalizationBounds": { "lstCelsius": { "min": 26, "max": 52 } }
+    },
+    "mumbai": {
+      "electricityTariffInrPerKwh": 9.2
+    },
+    "pune": {
+      "electricityTariffInrPerKwh": 8.4
+    },
+    "hyderabad": {
+      "electricityTariffInrPerKwh": 7.6
+    },
+    "chennai": {
+      "electricityTariffInrPerKwh": 6.8
+    }
+  }
+}

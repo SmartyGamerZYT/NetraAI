@@ -1,0 +1,607 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import citiesConfig from '../config/cities.config.json';
+
+const app = express();
+const port = Number(process.env.PORT || 3001);
+const STAC = 'https://planetarycomputer.microsoft.com/api/stac/v1';
+const PC_TILES = 'https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/{z}/{x}/{y}@1x.png';
+const PC_DATA = 'https://planetarycomputer.microsoft.com/api/data/v1';
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://ovp.dresel.systems/api-as/interpreter'];
+let lastGeocodeAt = 0;
+let geocodeQueue: Promise<void> = Promise.resolve();
+const geocodeResultCache = new Map<string, { time: number; value: unknown }>();
+const locationOptionCache = new Map<string, { time: number; value: unknown }>();
+const heatMapCache = new Map<string, { time: number; value: unknown }>();
+app.use(cors());
+app.use(express.json({ limit: '2mb' }));
+
+type Box = [number, number, number, number];
+type Scene = { id: string; properties?: Record<string, unknown> };
+const defaultCity = citiesConfig.cities.find((city) => city.id === citiesConfig.defaultCityId)!;
+const fail = (res: express.Response, error: unknown) => res.status(502).json({ error: error instanceof Error ? error.message : 'Upstream data source unavailable' });
+function readBox(value: unknown): Box | undefined {
+  if (typeof value !== 'string') return;
+  const parts = value.split(',').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return;
+  const [west, south, east, north] = parts;
+  if (west < -180 || east > 180 || south < -90 || north > 90 || west >= east || south >= north || east - west > 5 || north - south > 5) return;
+  return [west, south, east, north];
+}
+function boxAround(lon: number, lat: number, radius = 0.12): Box {
+  const dx = Math.min(2, radius / Math.max(0.15, Math.cos(lat * Math.PI / 180)));
+  return [Math.max(-180, lon - dx), Math.max(-90, lat - radius), Math.min(180, lon + dx), Math.min(90, lat + radius)];
+}
+function waitForGeocoder(): Promise<void> {
+  const next = geocodeQueue.then(async () => { const wait = 1000 - (Date.now() - lastGeocodeAt); if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait)); lastGeocodeAt = Date.now(); });
+  geocodeQueue = next.catch(() => {}); return next;
+}
+async function findScenes(collection: string, bbox: Box, datetime: string, limit = 20, cloudLimit = 60, cloudFirst = false) {
+  const response = await fetch(`${STAC}/search`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ collections: [collection], bbox, datetime, limit,
+      query: { 'eo:cloud_cover': { lt: cloudLimit } },
+      sortby: cloudFirst
+        ? [{ field: 'properties.eo:cloud_cover', direction: 'asc' }, { field: 'properties.datetime', direction: 'desc' }]
+        : [{ field: 'properties.datetime', direction: 'desc' }] }),
+    signal: AbortSignal.timeout(25000),
+  });
+  if (!response.ok) throw new Error(`Planetary Computer STAC returned ${response.status}`);
+  return await response.json() as { features?: Scene[] };
+}
+
+app.get('/api/health', (_req, res) => res.json({ status: 'ok', asOf: new Date().toISOString() }));
+app.get('/api/default-location', (_req, res) => res.json({ name: defaultCity.name, region: defaultCity.state, label: `${defaultCity.name}, ${defaultCity.state}`,
+  lon: defaultCity.center[0], lat: defaultCity.center[1], bbox: defaultCity.bbox, zoom: defaultCity.zoom }));
+
+async function cachedLocationOptions(key: string, fetcher: () => Promise<unknown>) {
+  const previous = locationOptionCache.get(key);
+  if (previous && Date.now() - previous.time < 24 * 60 * 60 * 1000) return previous.value;
+  const value = await fetcher(); locationOptionCache.set(key, { time: Date.now(), value }); return value;
+}
+
+app.get('/api/locations/countries', async (_req, res) => {
+  try {
+    const data = await cachedLocationOptions('countries', async () => {
+      const response = await fetch('https://countriesnow.space/api/v0.1/countries', { signal: AbortSignal.timeout(15000) });
+      if (!response.ok) throw new Error(`Country list provider returned ${response.status}`);
+      const body = await response.json() as { data?: Array<{ country?: string }> };
+      return (body.data || []).map((row) => row.country).filter(Boolean).sort();
+    });
+    res.set('Cache-Control', 'public, max-age=86400').json({ countries: data });
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/locations/states', async (req, res) => {
+  const country = String(req.query.country || '').trim();
+  if (!country || country.length > 100) return res.status(400).json({ error: 'Choose a country first.' });
+  try {
+    const states = await cachedLocationOptions(`states:${country.toLowerCase()}`, async () => {
+      const response = await fetch('https://countriesnow.space/api/v0.1/countries/states', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ country }), signal: AbortSignal.timeout(15000) });
+      if (!response.ok) throw new Error(`State list provider returned ${response.status}`);
+      const body = await response.json() as { data?: { states?: Array<{ name?: string }> } };
+      return (body.data?.states || []).map((row) => row.name).filter(Boolean).sort();
+    });
+    res.set('Cache-Control', 'public, max-age=86400').json({ states });
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/locations/cities', async (req, res) => {
+  const country = String(req.query.country || '').trim(); const state = String(req.query.state || '').trim();
+  if (!country || !state || country.length > 100 || state.length > 120) return res.status(400).json({ error: 'Choose a country and state first.' });
+  try {
+    const cities = await cachedLocationOptions(`cities:${country.toLowerCase()}:${state.toLowerCase()}`, async () => {
+      const response = await fetch('https://countriesnow.space/api/v0.1/countries/state/cities', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ country, state }), signal: AbortSignal.timeout(20000) });
+      if (!response.ok) throw new Error(`City list provider returned ${response.status}`);
+      const body = await response.json() as { data?: string[] };
+      return (body.data || []).sort((a, b) => a.localeCompare(b));
+    });
+    res.set('Cache-Control', 'public, max-age=86400').json({ cities });
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/locations/resolve', async (req, res) => {
+  const city = String(req.query.city || '').trim(); const state = String(req.query.state || '').trim(); const country = String(req.query.country || '').trim();
+  if (!city || !state || !country || [city, state, country].some((part) => part.length > 120)) return res.status(400).json({ error: 'Choose a country, state, and city.' });
+  try {
+    await waitForGeocoder();
+    const url = new URL('https://nominatim.openstreetmap.org/search');
+    url.search = new URLSearchParams({ city, state, country, format: 'jsonv2', addressdetails: '1', limit: '5' }).toString();
+    const response = await fetch(url, { headers: { 'user-agent': 'NetraAI/0.3 (urban climate research app)', accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+    if (!response.ok) throw new Error(`OpenStreetMap place lookup returned ${response.status}`);
+    const hits = await response.json() as Array<{ lat: string; lon: string; display_name: string; type?: string; boundingbox?: string[]; address?: Record<string, string> }>;
+    const hit = hits.find((candidate) => ['city', 'town', 'village', 'municipality', 'administrative'].includes(String(candidate.type))) || hits[0];
+    if (!hit) return res.status(404).json({ error: `Could not locate ${city}, ${state}, ${country}.`, solution: 'Check the city spelling or choose a larger nearby city in the selectors.' });
+    const lat = Number(hit.lat); const lon = Number(hit.lon);
+    let bbox: Box | undefined;
+    if (hit.boundingbox?.length === 4) {
+      const [south, north, west, east] = hit.boundingbox.map(Number);
+      bbox = readBox(`${west},${south},${east},${north}`);
+    }
+    bbox ||= boxAround(lon, lat);
+    res.json({ name: city, region: `${state}, ${country}`, label: `${city}, ${state}, ${country}`, lat, lon, bbox, zoom: hit.type === 'city' ? 11 : 13,
+      boundarySource: 'OpenStreetMap Nominatim place extent', boundaryNote: 'The geocoder extent is a search area, not an official municipal boundary.' });
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/geocode', async (req, res) => {
+  const query = String(req.query.q || '').trim();
+  if (query.length < 2) return res.status(400).json({ error: 'Enter at least two characters.' });
+  const coordinate = query.match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  if (coordinate) {
+    const lat = Number(coordinate[1]); const lon = Number(coordinate[2]);
+    if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) return res.json({ results: [{ name: 'Coordinate location', label: `${lat.toFixed(4)}, ${lon.toFixed(4)}`, lat, lon, bbox: boxAround(lon, lat), zoom: 13 }] });
+    return res.status(400).json({ error: 'Enter coordinates as latitude, longitude (for example: 12.9716, 77.5946). You can also click the map to set a pin.' });
+  }
+  const cached = geocodeResultCache.get(query.toLowerCase()); if (cached && Date.now() - cached.time < 5 * 60 * 1000) return res.set('Cache-Control', 'public, max-age=300').json(cached.value);
+  try {
+    await waitForGeocoder();
+    const url = new URL('https://nominatim.openstreetmap.org/search');
+    url.search = new URLSearchParams({ q: query, format: 'jsonv2', addressdetails: '1', limit: '5' }).toString();
+    const response = await fetch(url, { headers: { 'user-agent': 'NetraAI/0.2 (urban climate research app)', accept: 'application/json' }, signal: AbortSignal.timeout(12000) });
+    if (!response.ok) throw new Error(`OpenStreetMap geocoder returned ${response.status}`);
+    const hits = await response.json() as Array<{ lat: string; lon: string; display_name: string; name?: string; type?: string; address?: Record<string, string> }>;
+    const results = hits.map((hit) => {
+      const lat = Number(hit.lat); const lon = Number(hit.lon); const address = hit.address || {};
+      const label = [hit.name, address.city || address.town || address.village || address.county, address.state, address.country].filter(Boolean).filter((part, index, all) => all.indexOf(part) === index).join(', ') || hit.display_name;
+      return { name: hit.name || label, label, lat, lon, bbox: boxAround(lon, lat), zoom: hit.type === 'house' ? 15 : hit.type === 'city' ? 11 : 13 };
+    });
+    const result = { results, source: 'OpenStreetMap Nominatim', reason: results.length ? undefined : 'No matching place was found. Try a nearby town name or paste coordinates.' };
+    geocodeResultCache.set(query.toLowerCase(), { time: Date.now(), value: result });
+    res.set('Cache-Control', 'public, max-age=300').json(result);
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/imagery', async (req, res) => {
+  const bbox = readBox(req.query.bbox);
+  if (!bbox) return res.status(400).json({ error: 'A valid local bounding box is required. Search for a place or enter coordinates.' });
+  const layer = String(req.query.layer || 'ndvi');
+  const year = Number(req.query.year || new Date().getUTCFullYear());
+  if (!['ndvi', 'ndbi', 'truecolor', 'lst'].includes(layer)) return res.status(400).json({ error: 'Unsupported satellite layer.' });
+  if (!Number.isInteger(year) || year < 2017 || year > new Date().getUTCFullYear()) return res.status(400).json({ error: 'Choose a year from 2017 through the current year.' });
+  const optical = layer !== 'lst';
+  const collection = optical ? 'sentinel-2-l2a' : 'landsat-c2-l2';
+  try {
+    const data = await findScenes(collection, bbox, `${year}-01-01T00:00:00Z/${year}-12-31T23:59:59Z`, 100, optical ? 20 : 35);
+    const item = data.features?.[0];
+    if (!item) return res.status(404).json({ error: `No usable ${collection} scenes cover this area in ${year}. Try another year or a nearby location.` });
+    const params = new URLSearchParams({ collection, item: item.id });
+    let legend: { title: string; min: number; max: number; unit: string };
+    if (layer === 'truecolor') params.set('assets', 'visual');
+    else if (layer === 'ndvi') {
+      params.set('assets', 'B08'); params.append('assets', 'B04'); params.set('expression', '(B08_b1-B04_b1)/(B08_b1+B04_b1)');
+      params.set('rescale', '-1,1'); params.set('colormap_name', 'rdylgn'); legend = { title: 'NDVI', min: -1, max: 1, unit: 'index' };
+    } else if (layer === 'ndbi') {
+      params.set('assets', 'B11'); params.append('assets', 'B08'); params.set('expression', '(B11_b1-B08_b1)/(B11_b1+B08_b1)');
+      params.set('rescale', '-1,1'); params.set('colormap_name', 'rdylgn'); legend = { title: 'NDBI', min: -1, max: 1, unit: 'index' };
+    } else {
+      params.set('assets', 'lwir11'); params.set('expression', '(lwir11_b1*0.00341802+149)-273.15'); params.set('rescale', '0,60'); params.set('colormap_name', 'inferno');
+      legend = { title: 'Land-surface temperature', min: 0, max: 60, unit: '°C' };
+    }
+    res.set('Cache-Control', 'public, max-age=900').json({ layer, collection, itemId: item.id,
+      acquiredAt: item.properties?.datetime ?? null, cloudCoverPct: item.properties?.['eo:cloud_cover'] ?? null,
+      tiles: `${PC_TILES}?${params.toString()}`, legend: layer === 'truecolor' ? { title: 'Sentinel-2 true color', min: 0, max: 1, unit: 'reflectance' } : legend!,
+      attribution: 'Microsoft Planetary Computer · Copernicus Sentinel-2 / USGS Landsat',
+      note: layer === 'lst' ? 'Landsat Collection 2 Level-2 ST_B10 surface temperature during a daytime overpass.' : undefined });
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/heatmap', async (req, res) => {
+  const bbox = readBox(req.query.bbox);
+  if (!bbox) return res.status(400).json({ error: 'Select a city with a valid local map extent.' });
+  const year = Number(req.query.year || new Date().getUTCFullYear());
+  if (!Number.isInteger(year) || year < 2017 || year > new Date().getUTCFullYear()) return res.status(400).json({ error: 'Choose a year from 2017 through the current year.' });
+  const cacheKey = `${bbox.join(',')}:${year}`; const cached = heatMapCache.get(cacheKey);
+  if (cached && Date.now() - cached.time < 15 * 60 * 1000) return res.json(cached.value);
+  const [west, south, east, north] = bbox;
+  const gridSize = 4;
+  const lonStep = (east - west) / gridSize; const latStep = (north - south) / gridSize;
+  const features = [] as Array<{ type: 'Feature'; id: string; properties: { row: number; column: number }; geometry: { type: 'Polygon'; coordinates: number[][][] } }>;
+  for (let row = 0; row < gridSize; row++) for (let column = 0; column < gridSize; column++) {
+    const cellWest = west + column * lonStep; const cellEast = column === gridSize - 1 ? east : cellWest + lonStep;
+    const cellSouth = south + row * latStep; const cellNorth = row === gridSize - 1 ? north : cellSouth + latStep;
+    features.push({ type: 'Feature', id: `${row}-${column}`, properties: { row, column }, geometry: { type: 'Polygon', coordinates: [[[cellWest, cellSouth], [cellEast, cellSouth], [cellEast, cellNorth], [cellWest, cellNorth], [cellWest, cellSouth]]] } });
+  }
+  const asFeatureCollection = { type: 'FeatureCollection', features };
+  const statsRequest = async (collection: string, item: string, assets: string[], expression?: string, categorical = false) => {
+    type StatsResponse = { features?: Array<{ id?: string; properties?: { statistics?: Record<string, { mean?: number; count?: number; valid_pixels?: number; valid_percent?: number; histogram?: [number[], number[]] }> } }> };
+    const results: StatsResponse[] = []; let nextFeature = 0;
+    const worker = async () => { while (nextFeature < features.length) {
+      const feature = features[nextFeature++];
+      const url = new URL(`${PC_DATA}/item/statistics`); const params = new URLSearchParams({ collection, item });
+      if (expression) params.set('expression', expression);
+      if (categorical) { params.set('categorical', 'true'); for (const klass of [10, 20, 30, 40, 50, 60, 80, 90, 95, 100]) params.append('c', String(klass)); }
+      assets.forEach((asset) => params.append('assets', asset)); url.search = params.toString();
+      const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'FeatureCollection', features: [feature] }), signal: AbortSignal.timeout(60000) });
+      if (!response.ok) { const detail = (await response.text()).slice(0, 700); throw new Error(`Planetary Computer pixel statistics returned ${response.status}: ${detail}`); }
+      results.push(await response.json() as StatsResponse);
+    } };
+    await Promise.all([worker(), worker()]);
+    return { features: results.flatMap((batch) => batch.features || []) } as StatsResponse;
+  };
+  try {
+    const from = `${year}-01-01T00:00:00Z`; const to = `${year}-12-31T23:59:59Z`;
+    const [thermalScenes, vegetationScenes] = await Promise.all([
+      findScenes('landsat-c2-l2', bbox, `${from}/${to}`, 100, 35),
+      findScenes('sentinel-2-l2a', bbox, `${from}/${to}`, 100, 20),
+    ]);
+    const thermalItem = thermalScenes.features?.[0]; const vegetationItem = vegetationScenes.features?.[0];
+    if (!thermalItem || !vegetationItem) return res.status(404).json({ unavailable: true,
+      reason: `No usable Landsat temperature or Sentinel-2 vegetation scene covers this city extent in ${year}.`,
+      solution: 'Choose another year, or try again after the next clear satellite pass.' });
+    const [thermalStats, vegetationStats, builtStats, worldCoverSearch] = await Promise.all([
+      statsRequest('landsat-c2-l2', thermalItem.id, ['lwir11'], '(lwir11_b1*0.00341802+149)-273.15'),
+      statsRequest('sentinel-2-l2a', vegetationItem.id, ['B08', 'B04'], '(B08_b1-B04_b1)/(B08_b1+B04_b1)'),
+      statsRequest('sentinel-2-l2a', vegetationItem.id, ['B11', 'B08'], '(B11_b1-B08_b1)/(B11_b1+B08_b1)'),
+      fetch(`${STAC}/search`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ collections: ['esa-worldcover'], bbox, limit: 20 }), signal: AbortSignal.timeout(25000) }).then(async (r) => r.ok ? await r.json() as { features?: Array<{ id: string; bbox?: number[] }> } : { features: [] }),
+    ]);
+    const readStat = (feature: { id?: string; properties?: { statistics?: Record<string, { mean?: number; count?: number; valid_pixels?: number; valid_percent?: number }> } } | undefined, expression: string) => {
+      const stat = feature?.properties?.statistics?.[expression];
+      const count = Number(stat?.count ?? stat?.valid_pixels ?? 0); const mean = Number(stat?.mean);
+      return Number.isFinite(mean) && count > 0 ? { mean, count } : undefined;
+    };
+    const lstExpr = '(lwir11_b1*0.00341802+149)-273.15'; const ndviExpr = '(B08_b1-B04_b1)/(B08_b1+B04_b1)'; const ndbiExpr = '(B11_b1-B08_b1)/(B11_b1+B08_b1)';
+    const thermalById = new Map((thermalStats.features || []).map((feature) => [String(feature.id), feature]));
+    const vegetationById = new Map((vegetationStats.features || []).map((feature) => [String(feature.id), feature]));
+    const builtById = new Map((builtStats.features || []).map((feature) => [String(feature.id), feature]));
+    const worldCoverItems = worldCoverSearch.features || [];
+    const worldCoverByCell = new Map<string, { item: string; feature: typeof features[number] }[]>();
+    for (const cell of features) {
+      const coords = cell.geometry.coordinates[0]; const cx = (coords[0][0] + coords[2][0]) / 2; const cy = (coords[0][1] + coords[2][1]) / 2;
+      const tile = worldCoverItems.find((x) => { const b = x.bbox; return b && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3]; });
+      if (tile) worldCoverByCell.set(cell.id, [{ item: tile.id, feature: cell }]);
+    }
+    const coverResponses = await Promise.all([...new Set([...worldCoverByCell.values()].flat().map((x) => x.item))].map(async (item) => ({ item, stats: await statsRequest('esa-worldcover', item, ['map'], undefined, true) })));
+    const coverByCell = new Map<string, Record<number, number>>();
+    for (const response of coverResponses) for (const row of response.stats.features || []) {
+      const histogram = row.properties?.statistics?.map_b1?.histogram; if (!histogram) continue;
+      const counts = histogram[0], classes = histogram[1]; const values: Record<number, number> = {};
+      classes.forEach((klass, i) => { values[klass] = counts[i] || 0; }); coverByCell.set(String(row.id), values);
+    }
+    const cells = features.map((feature) => {
+      const temperature = readStat(thermalById.get(feature.id), lstExpr); const green = readStat(vegetationById.get(feature.id), ndviExpr); const ndbi = readStat(builtById.get(feature.id), ndbiExpr);
+      const cover = coverByCell.get(feature.id); const openLandPixels = (cover?.[30] || 0) + (cover?.[60] || 0); const coverPixels = cover ? Object.values(cover).reduce((a, b) => a + b, 0) : 0;
+      return { ...feature, properties: { ...feature.properties, lstCelsius: temperature?.mean, lstPixelCount: temperature?.count || 0, ndvi: green?.mean, ndviPixelCount: green?.count || 0, ndbi: ndbi?.mean, ndbiPixelCount: ndbi?.count || 0, openLandPixels, openLandPct: coverPixels ? Number((openLandPixels * 100 / coverPixels).toFixed(1)) : undefined, builtPixels: cover?.[50] || 0, waterPixels: cover?.[80] || 0, treePixels: cover?.[10] || 0, coverPixels, landCoverAvailable: Boolean(cover) } };
+    }).filter((feature) => Number.isFinite(feature.properties.lstCelsius) && Number.isFinite(feature.properties.ndvi));
+    if (cells.length < 4) return res.status(200).json({ unavailable: true,
+      reason: `Only ${cells.length} grid cells had valid, paired temperature and vegetation pixels in ${year}.`,
+      solution: 'Try a different year or a smaller city extent with clear scenes from both satellites.',
+      landsatDate: thermalItem.properties?.datetime, sentinelDate: vegetationItem.properties?.datetime });
+    const quantile = (values: number[], fraction: number) => { const sorted = [...values].sort((a, b) => a - b); const index = (sorted.length - 1) * fraction; const floor = Math.floor(index); return sorted[floor] + (sorted[Math.ceil(index)] - sorted[floor]) * (index - floor); };
+    const heatThresholdCelsius = quantile(cells.map((cell) => cell.properties.lstCelsius!), 0.75);
+    const ndviThreshold = quantile(cells.map((cell) => cell.properties.ndvi!), 0.5);
+    const maxHeatCelsius = Math.max(...cells.map((cell) => cell.properties.lstCelsius!));
+    const ranked = cells.map((cell) => ({ ...cell, properties: { ...cell.properties,
+      highHeat: cell.properties.lstCelsius! > heatThresholdCelsius,
+      heatIntensity: Math.max(0, Math.min(1, (cell.properties.lstCelsius! - heatThresholdCelsius) / Math.max(0.1, maxHeatCelsius - heatThresholdCelsius))),
+      lowVegetation: cell.properties.ndvi! < ndviThreshold,
+      prioritySignal: cell.properties.lstCelsius! > heatThresholdCelsius && cell.properties.ndvi! < ndviThreshold,
+      plantationCandidate: cell.properties.lstCelsius! > heatThresholdCelsius && (cell.properties.openLandPct || 0) >= 30,
+    } })).sort((a, b) => Number(b.properties.prioritySignal) - Number(a.properties.prioritySignal) || b.properties.lstCelsius! - a.properties.lstCelsius!);
+    const totalLstPixels = ranked.reduce((sum, cell) => sum + cell.properties.lstPixelCount, 0);
+    const totalNdviPixels = ranked.reduce((sum, cell) => sum + cell.properties.ndviPixelCount, 0);
+    const weighted = (value: 'lstCelsius' | 'ndvi', count: 'lstPixelCount' | 'ndviPixelCount') => ranked.reduce((sum, cell) => sum + cell.properties[value]! * cell.properties[count], 0) / Math.max(1, ranked.reduce((sum, cell) => sum + cell.properties[count], 0));
+    const result = { available: true, geojson: { type: 'FeatureCollection', features: ranked }, gridCellCount: ranked.length,
+      pixelCounts: { lst: totalLstPixels, ndvi: totalNdviPixels }, meanLstCelsius: Number(weighted('lstCelsius', 'lstPixelCount').toFixed(2)), meanNdvi: Number(weighted('ndvi', 'ndviPixelCount').toFixed(3)),
+      heatThresholdCelsius: Number(heatThresholdCelsius.toFixed(2)), ndviThreshold: Number(ndviThreshold.toFixed(3)),
+      priorityCellCount: ranked.filter((cell) => cell.properties.prioritySignal).length,
+      highHeatCellCount: ranked.filter((cell) => cell.properties.highHeat).length,
+      openPlantingCellCount: ranked.filter((cell) => cell.properties.plantationCandidate).length,
+      landsat: { itemId: thermalItem.id, acquiredAt: thermalItem.properties?.datetime, cloudCoverPct: thermalItem.properties?.['eo:cloud_cover'] },
+      sentinel2: { itemId: vegetationItem.id, acquiredAt: vegetationItem.properties?.datetime, cloudCoverPct: vegetationItem.properties?.['eo:cloud_cover'] },
+      resolutionNote: 'The bounding box is divided into 4×4 cells. Every valid pixel in each cell is included in the raster statistics; cells are classified relative to this selected city extent. The box extent is geocoder-derived, not an official municipal boundary.',
+      recommendation: worldCoverItems.length ? 'Red cells combine high surface heat, low vegetation, and at least 30% grass or bare/sparse cover in ESA WorldCover 2021. They are candidate zones, not confirmed vacant or plantable parcels; verify access, ownership, utilities, soil, and current land use before planting.' : 'Temperature and vegetation were analyzed, but no land-cover tile covered this extent. Open planting parcels cannot be identified until land-cover data are available.',
+      landCoverSource: worldCoverItems.length ? 'ESA WorldCover 2021 · 10 m categorical land cover' : undefined,
+      landCoverNote: worldCoverItems.length ? 'Open land means mapped grassland or bare/sparse vegetation. WorldCover is a 2021 land-cover baseline; current site conditions must be checked on the ground.' : 'Land-cover coverage was not returned for this city extent; no open-land candidates are marked.' };
+    heatMapCache.set(cacheKey, { time: Date.now(), value: result });
+    res.set('Cache-Control', 'public, max-age=900').json(result);
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/places', async (req, res) => {
+  const bbox = readBox(req.query.bbox);
+  if (!bbox) return res.status(400).json({ error: 'A valid local bounding box is required.' });
+  const [west, south, east, north] = bbox;
+  const query = `[out:json][timeout:25];(node[amenity~"school|hospital|clinic|social_facility"](${south},${west},${north},${east});way[amenity~"school|hospital|clinic|social_facility"](${south},${west},${north},${east}););out center tags;`;
+  try {
+    let data: Record<string, unknown> | undefined; let lastStatus = 0;
+    for (const endpoint of OVERPASS) {
+      const upstream = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'NetraAI/0.2 (urban climate research app)' },
+        body: new URLSearchParams({ data: query }), signal: AbortSignal.timeout(30000) });
+      if (!upstream.ok) { lastStatus = upstream.status; continue; }
+      data = await upstream.json() as Record<string, unknown>; break;
+    }
+    if (!data) throw new Error(`OpenStreetMap feature service returned ${lastStatus || 'no response'}. Retry shortly; the public service may be busy.`);
+    res.set('Cache-Control', 'public, max-age=1800').json({ ...data, source: 'OpenStreetMap via Overpass', attribution: '© OpenStreetMap contributors' });
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/wards', async (req, res) => {
+  const bbox = readBox(req.query.bbox);
+  if (!bbox) return res.status(400).json({ error: 'A valid local bounding box is required.' });
+  const [west, south, east, north] = bbox;
+  const query = `[out:json][timeout:25];way[boundary=administrative][admin_level~"8|9|10"](${south},${west},${north},${east});out geom;`;
+  try {
+    let data: { elements?: Array<{ id: number; tags?: Record<string, string>; geometry?: Array<{ lat: number; lon: number }> }> } | undefined;
+    let lastStatus = 0;
+    for (const endpoint of OVERPASS) {
+      const upstream = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'NetraAI/0.2 (urban climate research app)' },
+        body: new URLSearchParams({ data: query }), signal: AbortSignal.timeout(30000) });
+      if (!upstream.ok) { lastStatus = upstream.status; continue; }
+      data = await upstream.json() as typeof data; break;
+    }
+    if (!data) return res.status(502).json({ unavailable: true, reason: `OpenStreetMap boundary service returned ${lastStatus || 'no response'}.`, solution: 'Retry in a minute or use an official municipal boundary dataset for this area.' });
+    const features = (data.elements || []).filter((way) => way.geometry && way.geometry.length >= 4 && way.geometry[0].lat === way.geometry.at(-1)!.lat && way.geometry[0].lon === way.geometry.at(-1)!.lon).map((way) => ({
+      type: 'Feature', properties: { ...way.tags, osmId: way.id }, geometry: { type: 'Polygon', coordinates: [way.geometry!.map((point) => [point.lon, point.lat])] },
+    }));
+    res.set('Cache-Control', 'public, max-age=3600').json({ geojson: { type: 'FeatureCollection', features }, wardCount: features.length,
+      verifiedOfficial: false, source: 'OpenStreetMap via Overpass',
+      unavailable: features.length === 0, reason: features.length ? undefined : 'No mapped ward-level administrative polygons were found in this area.',
+      solution: features.length ? 'OSM boundaries are community mapped; verify them with the municipality before official use.' : 'No ward boundary polygons are present in OpenStreetMap for these coordinates. Use a nearby mapped administrative area or add an official municipal GeoJSON boundary dataset; satellite imagery can still be analysed without ward boundaries.' });
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/prediction-series', async (req, res) => {
+  const lon = Number(req.query.lon); const lat = Number(req.query.lat);
+  const unit = String(req.query.unit || 'years'); const past = Number(req.query.past || (unit === 'days' ? 180 : unit === 'months' ? 24 : 5)); const future = Number(req.query.future || 1);
+  if (!Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lon) > 180 || Math.abs(lat) > 90) return res.status(400).json({ error: 'Valid latitude and longitude are required.' });
+  if (!['days', 'months', 'years'].includes(unit) || !Number.isInteger(past) || past < 1 || past > 3650 || !Number.isInteger(future) || future < 1 || future > 3650) return res.status(400).json({ error: 'Choose a valid daily, monthly, or yearly interval.' });
+  const now = new Date(); const dayMs = 86400000; const durationDays = unit === 'days' ? past : unit === 'months' ? past * 30.4375 : past * 365.25;
+  const start = new Date(now.getTime() - durationDays * dayMs); const pointBox: Box = [lon - 0.002, lat - 0.002, lon + 0.002, lat + 0.002];
+  try {
+    const scenes = await findScenes('landsat-c2-l2', pointBox, `${start.toISOString()}/${now.toISOString()}`, 100, 25);
+    const candidates = (scenes.features || []).slice(0, 72); const sampled: Array<{ date: string; lstCelsius: number }> = [];
+    let nextIndex = 0;
+    const worker = async () => { while (nextIndex < candidates.length) { const scene = candidates[nextIndex++]; const url = new URL(`${PC_DATA}/item/point/${lon},${lat}`); url.search = new URLSearchParams({ collection: 'landsat-c2-l2', item: scene.id, assets: 'lwir11' }).toString();
+        try { const response = await fetch(url, { signal: AbortSignal.timeout(12000) }); if (!response.ok) continue; const body = await response.json() as { values?: number[] }; const dn = Number(body.values?.[0]); if (!Number.isFinite(dn) || dn <= 0 || dn >= 65535) continue; const temp = dn * 0.00341802 + 149 - 273.15; if (temp < -20 || temp > 80) continue; sampled.push({ date: String(scene.properties?.datetime || ''), lstCelsius: Number(temp.toFixed(2)) }); } catch { /* skip an individual unavailable scene */ }
+      } };
+    await Promise.all(Array.from({ length: 5 }, () => worker())); sampled.sort((a, b) => a.date.localeCompare(b.date));
+    const median = (values: number[]) => { const sorted = [...values].sort((a,b)=>a-b); const mid = Math.floor(sorted.length/2); return sorted.length % 2 ? sorted[mid] : (sorted[mid-1]+sorted[mid])/2; };
+    const grouped = new Map<string, typeof sampled>(); for (const row of sampled) { const key = row.date.slice(0,7); grouped.set(key, [...(grouped.get(key) || []), row]); }
+    const observations = unit === 'days' ? sampled : [...grouped.entries()].sort(([a],[b])=>a.localeCompare(b)).map(([month, rows]) => ({ date: `${month}-15T12:00:00Z`, lstCelsius: Number(median(rows.map((r)=>r.lstCelsius)).toFixed(2)) }));
+    if (observations.length < 3) return res.json({ available: false, unit, past, future, observations, forecasts: [], reason: `Only ${observations.length} usable ${unit === 'days' ? 'satellite acquisitions' : 'monthly satellite medians'} were found in the selected ${unit} window.`, solution: 'Expand the past window or try a nearby coordinate with more clear satellite coverage.' });
+    const normals = new Map<number, number>(); for (let month=0; month<12; month++) { const vals=observations.filter(r=>new Date(r.date).getUTCMonth()===month).map(r=>r.lstCelsius); if(vals.length) normals.set(month,median(vals)); }
+    const xs = observations.map((row) => new Date(row.date).getTime() / (dayMs * 365.25)); const meanX=xs.reduce((a,b)=>a+b,0)/xs.length;
+    const baseline=observations.map((row)=>unit==='days'?row.lstCelsius:row.lstCelsius-(normals.get(new Date(row.date).getUTCMonth()) ?? 0)); const meanY=baseline.reduce((a,b)=>a+b,0)/baseline.length;
+    const denominator=xs.reduce((s,x)=>s+(x-meanX)**2,0); const slope=denominator>0?xs.reduce((s,x,i)=>s+(x-meanX)*(baseline[i]-meanY),0)/denominator:0; const intercept=meanY-slope*meanX;
+    const futureDays = unit === 'days' ? future : unit === 'months' ? future * 30.4375 : future * 365.25; const forecasts = Array.from({ length: 5 }, (_, i) => { const date = new Date(now.getTime() + futureDays * dayMs * (i + 1) / 5); const anomaly=intercept+slope*(date.getTime()/(dayMs*365.25)); const seasonal=unit==='days'?0:(normals.get(date.getUTCMonth())??meanY); return { date: date.toISOString(), lstCelsius: Number(Math.max(-10, Math.min(65, seasonal+anomaly)).toFixed(1)) }; });
+    res.json({ available: true, unit, past, future, observations, rawSceneCount: sampled.length, forecasts, trendCelsiusPerYear: Number(slope.toFixed(3)), source: 'Microsoft Planetary Computer · USGS Landsat Collection 2 Level-2', caveat: `Observed points are ${unit === 'days' ? 'individual clear-sky Landsat acquisitions' : 'monthly median Landsat temperatures'}; monthly/yearly views adjust the fitted trend for recurring calendar-month temperature patterns. The 30-day/11-km climate context is separate. Future values are exploratory trend extrapolations, not weather forecasts; short windows are especially uncertain.` });
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/prediction', async (req, res) => {
+  const lon = Number(req.query.lon); const lat = Number(req.query.lat);
+  if (!Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lon) > 180 || Math.abs(lat) > 90) return res.status(400).json({ error: 'Valid latitude and longitude are required.' });
+  const now = new Date(); const month = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const pointBox: Box = [lon - 0.002, lat - 0.002, lon + 0.002, lat + 0.002];
+  const observations: Array<{ year: number; date: string; lstCelsius: number; cloudCoverPct: number }> = [];
+  const vegetation: Array<{ year: number; date: string; ndvi: number; cloudCoverPct: number }> = [];
+  const sample = async (collection: string, item: string, assets: string[]) => {
+    const url = new URL(`${PC_DATA}/item/point/${lon},${lat}`);
+    const params = new URLSearchParams({ collection, item }); assets.forEach((asset) => params.append('assets', asset)); url.search = params.toString();
+    const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+    if (!response.ok) return [] as number[];
+    const result = await response.json() as { values?: number[] };
+    return result.values || [];
+  };
+  try {
+    for (let year = now.getUTCFullYear() - 5; year <= now.getUTCFullYear(); year++) {
+      const lastDay = new Date(Date.UTC(year, now.getUTCMonth() + 1, 0)).getUTCDate();
+      const dateRange = `${year}-${month}-01T00:00:00Z/${year}-${month}-${lastDay}T23:59:59Z`;
+      const [thermalScenes, vegetationScenes] = await Promise.all([
+        findScenes('landsat-c2-l2', pointBox, dateRange, 10, 25, true),
+        findScenes('sentinel-2-l2a', pointBox, dateRange, 10, 25, true),
+      ]);
+      const [thermalObservation, vegetationObservation] = await Promise.all([
+        (async () => {
+          for (const scene of thermalScenes.features || []) {
+            const values = await sample('landsat-c2-l2', scene.id, ['lwir11']); const dn = Number(values[0]);
+            if (!Number.isFinite(dn) || dn <= 0 || dn >= 65535) continue;
+            const temperature = dn * 0.00341802 + 149 - 273.15;
+            if (temperature < -20 || temperature > 80) continue;
+            return { year, date: String(scene.properties?.datetime || ''), lstCelsius: Number(temperature.toFixed(2)), cloudCoverPct: Number(scene.properties?.['eo:cloud_cover'] ?? 100) };
+          }
+          return undefined;
+        })(),
+        (async () => {
+          for (const scene of vegetationScenes.features || []) {
+            const values = await sample('sentinel-2-l2a', scene.id, ['B08', 'B04']);
+            const nir = Number(values[0]); const red = Number(values[1]); const denominator = nir + red;
+            if (!Number.isFinite(nir) || !Number.isFinite(red) || nir <= 0 || red < 0 || denominator <= 0) continue;
+            const ndvi = (nir - red) / denominator;
+            if (ndvi < -1 || ndvi > 1) continue;
+            return { year, date: String(scene.properties?.datetime || ''), ndvi: Number(ndvi.toFixed(3)), cloudCoverPct: Number(scene.properties?.['eo:cloud_cover'] ?? 100) };
+          }
+          return undefined;
+        })(),
+      ]);
+      if (thermalObservation) observations.push(thermalObservation);
+      if (vegetationObservation) vegetation.push(vegetationObservation);
+    }
+    if (observations.length < 3) return res.status(200).json({ available: false, reason: `Only ${observations.length} valid same-season Landsat temperature observations were found and ${vegetation.length} NDVI observations. At least 3 temperature years are needed for a trend; heat-and-green comparison also needs 3 paired years.`, solution: 'Try a nearby pin with clearer coverage, or return after another satellite pass. The app will not fill missing satellite values with estimates.', observations, vegetation, source: 'Microsoft Planetary Computer · USGS Landsat Collection 2 Level-2 · Copernicus Sentinel-2 L2A' });
+    const xs = observations.map((row) => row.year); const ys = observations.map((row) => row.lstCelsius);
+    const xMean = xs.reduce((a, b) => a + b, 0) / xs.length; const yMean = ys.reduce((a, b) => a + b, 0) / ys.length;
+    const slope = xs.reduce((sum, x, index) => sum + (x - xMean) * (ys[index] - yMean), 0) / xs.reduce((sum, x) => sum + (x - xMean) ** 2, 0);
+    const intercept = yMean - slope * xMean;
+    const meanAbsoluteResidual = ys.reduce((sum, value, index) => sum + Math.abs(value - (intercept + slope * xs[index])), 0) / ys.length;
+    const predictions = [1, 3].map((yearsAhead) => {
+      const lstCelsius = intercept + slope * (now.getUTCFullYear() + yearsAhead);
+      const spread = Math.max(1, meanAbsoluteResidual * 2);
+      return { yearsAhead, year: now.getUTCFullYear() + yearsAhead, lstCelsius: Number(lstCelsius.toFixed(1)),
+        trendRangeCelsius: [Number(Math.max(-10, lstCelsius - spread).toFixed(1)), Number(Math.min(60, lstCelsius + spread).toFixed(1))] };
+    });
+    const paired = observations.flatMap((temperature) => {
+      const green = vegetation.find((row) => row.year === temperature.year);
+      return green ? [{ year: temperature.year, lstCelsius: temperature.lstCelsius, ndvi: green.ndvi, lstDate: temperature.date, ndviDate: green.date }] : [];
+    });
+    let heatGreenAnalysis: Record<string, unknown>;
+    if (paired.length < 3) {
+      heatGreenAnalysis = { available: false, reason: `Only ${paired.length} years have both valid temperature and NDVI samples at this coordinate; at least 3 paired years are needed to compare local heat and vegetation.`, solution: 'Try a nearby pin with clear coverage in both satellites, or rerun after the next satellite pass.', pairedYears: paired.length };
+    } else {
+      const current = paired.at(-1)!; const baseline = paired.slice(0, -1);
+      const percentile = (values: number[], fraction: number) => { const sorted = [...values].sort((a, b) => a - b); const index = (sorted.length - 1) * fraction; const lower = Math.floor(index); return sorted[lower] + (sorted[Math.ceil(index)] - sorted[lower]) * (index - lower); };
+      const historicalHeatP75 = percentile(baseline.map((row) => row.lstCelsius), 0.75);
+      const historicalNdviMedian = percentile(baseline.map((row) => row.ndvi), 0.5);
+      const heatAnomaly = current.lstCelsius > historicalHeatP75;
+      const vegetationDeficit = current.ndvi < historicalNdviMedian;
+      heatGreenAnalysis = { available: true, current, historicalHeatP75Celsius: Number(historicalHeatP75.toFixed(2)), historicalNdviMedian: Number(historicalNdviMedian.toFixed(3)), heatAnomaly, vegetationDeficit, prioritySignal: heatAnomaly && vegetationDeficit,
+        recommendation: heatAnomaly && vegetationDeficit
+          ? 'This point is hotter than its own same-season historical 75th percentile and has lower NDVI than its local historical median. Survey nearby public land and validate ownership, utilities, and soil before prioritizing native canopy planting. This signal does not identify a plantable parcel.'
+          : heatAnomaly ? 'This point has a same-season heat anomaly, but NDVI is not below its local baseline. Review shade, surface material, and nearby public land before choosing an intervention.'
+            : vegetationDeficit ? 'Vegetation is below this point’s historical median, but the temperature sample is not above its local heat threshold. Check nearby shade and land-use before prioritizing.'
+              : 'The latest paired observation does not meet this point’s historical heat and vegetation-deficit criteria.' };
+    }
+    res.json({ available: true, model: 'Ordinary least-squares linear trend on observed same-month Landsat surface temperature', slopeCelsiusPerYear: Number(slope.toFixed(2)), meanAbsoluteResidualCelsius: Number(meanAbsoluteResidual.toFixed(2)), predictions, observations, vegetation, heatGreenAnalysis, source: 'Microsoft Planetary Computer · USGS Landsat Collection 2 Level-2 · Copernicus Sentinel-2 L2A', caveat: 'Trend extrapolation, not a weather forecast. It uses clear satellite samples at one coordinate in the current calendar month; seasonal variability and future land-use changes are not modeled. The displayed trend range is ±2× historical mean absolute residual (minimum ±1°C), not a statistical confidence interval. Heat and green comparisons use the coordinate’s own historical baseline, not a citywide comparison.' });
+  } catch (error) { fail(res, error); }
+});
+
+app.get('/api/land-environment', async (req, res) => {
+  const lat = Number(req.query.lat); const lon = Number(req.query.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return res.status(400).json({ error: 'Valid coordinates are required for land-condition data.' });
+  const today = new Date(); const end = new Date(today.getTime() - 5 * 86400000); const start = new Date(end.getTime() - 29 * 86400000);
+  const dateString = (date: Date) => date.toISOString().slice(0, 10);
+  const soilUrl = new URL('https://rest.isric.org/soilgrids/v2.0/properties/query');
+  soilUrl.search = new URLSearchParams({ lon: String(lon), lat: String(lat), property: 'phh2o', depth: '0-5cm', value: 'mean' }).toString();
+  for (const property of ['soc', 'nitrogen', 'clay', 'sand']) soilUrl.searchParams.append('property', property);
+  const weatherUrl = new URL('https://archive-api.open-meteo.com/v1/archive');
+  weatherUrl.search = new URLSearchParams({ latitude: String(lat), longitude: String(lon), start_date: dateString(start), end_date: dateString(end),
+    hourly: 'soil_moisture_0_to_7cm,soil_temperature_0_to_7cm', daily: 'temperature_2m_max,temperature_2m_min,precipitation_sum', timezone: 'auto' }).toString();
+  const elevationUrl = new URL('https://api.open-meteo.com/v1/elevation'); elevationUrl.search = new URLSearchParams({ latitude: String(lat), longitude: String(lon) }).toString();
+  const [soilResult, weatherResult, elevationResult] = await Promise.allSettled([
+    fetch(soilUrl, { signal: AbortSignal.timeout(25000) }).then(async (r) => { if (!r.ok) throw new Error(`SoilGrids returned ${r.status}`); return await r.json() as { properties?: { layers?: Array<{ name: string; unit_measure?: { target_units?: string; d_factor?: number }; depths?: Array<{ label?: string; values?: { mean?: number | null } }> }> } }; }),
+    fetch(weatherUrl, { signal: AbortSignal.timeout(25000) }).then(async (r) => { if (!r.ok) throw new Error(`Open-Meteo Archive returned ${r.status}`); return await r.json() as { hourly?: { soil_moisture_0_to_7cm?: Array<number | null>; soil_temperature_0_to_7cm?: Array<number | null> }; daily?: { time?: string[]; temperature_2m_max?: Array<number | null>; temperature_2m_min?: Array<number | null>; precipitation_sum?: Array<number | null> }; latitude?: number; longitude?: number }; }),
+    fetch(elevationUrl, { signal: AbortSignal.timeout(15000) }).then(async (r) => { if (!r.ok) throw new Error(`Elevation API returned ${r.status}`); return await r.json() as { elevation?: number[] } }),
+  ]);
+  let soil: Record<string, unknown> | undefined; let soilError: string | undefined; let weather: Record<string, unknown> | undefined; let weatherError: string | undefined;
+  if (soilResult.status === 'fulfilled') {
+    const layers = soilResult.value.properties?.layers || []; const values: Record<string, { value: number; unit: string } | undefined> = {};
+    for (const row of layers) { const raw = row.depths?.[0]?.values?.mean; const factor = Number(row.unit_measure?.d_factor || 1); const value = raw === null || raw === undefined || !Number.isFinite(Number(raw)) ? undefined : Number(raw) / factor; values[row.name] = value === undefined ? undefined : { value: Number(value.toFixed(3)), unit: row.unit_measure?.target_units || '' }; }
+    const hasAny = Object.values(values).some(Boolean); const ph = values.phh2o?.value; const soc = values.soc?.value;
+    const fertilityClass = ph === undefined || soc === undefined ? 'Insufficient soil data for a fertility screen' : ph >= 5.5 && ph <= 7.5 && soc >= 10 ? 'Potentially favorable soil signal' : ph < 5.5 || ph > 8.5 || soc < 5 ? 'Potential low-fertility constraints' : 'Mixed soil signal; crop-specific review needed';
+    soil = { available: hasAny, depth: '0-5 cm', values, fertilityClass,
+      note: hasAny ? 'SoilGrids modelled soil property estimates; spatial support is much coarser than an individual parcel.' : 'SoilGrids returned no values at this coordinate (common in masked or built-up pixels). Fertility cannot be rated from the supplied image.' };
+  } else soilError = soilResult.reason instanceof Error ? soilResult.reason.message : 'Soil property service unavailable.';
+  if (weatherResult.status === 'fulfilled') {
+    const data = weatherResult.value; const mean = (arr?: Array<number | null>) => { const v = (arr || []).filter((n): n is number => typeof n === 'number' && Number.isFinite(n)); return v.length ? v.reduce((a,b)=>a+b,0)/v.length : undefined; };
+    const maxes = data.daily?.temperature_2m_max || []; const mins = data.daily?.temperature_2m_min || []; const rain = data.daily?.precipitation_sum || [];
+    const validMax = maxes.filter((v): v is number => typeof v === 'number' && Number.isFinite(v)); const validMin = mins.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const validRain = rain.filter((v): v is number => typeof v === 'number' && Number.isFinite(v)); const soilWater = data.hourly?.soil_moisture_0_to_7cm || [];
+    const recentWater = soilWater.slice(-168); const recentMoisture = mean(recentWater); const monthMoisture = mean(soilWater);
+    const moistureStatus = recentMoisture === undefined || monthMoisture === undefined ? undefined : recentMoisture < monthMoisture * 0.8 ? 'Drier than this month’s modelled average' : recentMoisture > monthMoisture * 1.2 ? 'Wetter than this month’s modelled average' : 'Near this month’s modelled average';
+    weather = { available: validMax.length > 0, source: 'Open-Meteo Archive · ERA5/ERA5-Land reanalysis', gridCell: [data.latitude, data.longitude], period: `${dateString(start)} to ${dateString(end)}`,
+      meanDailyHighCelsius: mean(validMax) === undefined ? undefined : Number(mean(validMax)!.toFixed(1)), meanDailyLowCelsius: mean(validMin) === undefined ? undefined : Number(mean(validMin)!.toFixed(1)),
+      daysAbove35C: validMax.filter((v) => v >= 35).length, daysBelow5C: validMin.filter((v) => v <= 5).length,
+      precipitationTotalMm: validRain.length ? Number(validRain.reduce((a,b)=>a+b,0).toFixed(1)) : undefined,
+      recentSoilMoistureM3M3: recentMoisture === undefined ? undefined : Number(recentMoisture.toFixed(3)), moistureStatus,
+      recentSoilTemperatureCelsius: mean(data.hourly?.soil_temperature_0_to_7cm) === undefined ? undefined : Number(mean(data.hourly?.soil_temperature_0_to_7cm)!.toFixed(1)),
+      note: 'Weather and shallow soil moisture/temperature are gridded reanalysis context, not measurements of this parcel. Soil moisture at 0–7 cm is not groundwater level; temperature flags are general screening indicators, not crop-specific limits.' };
+  } else weatherError = weatherResult.reason instanceof Error ? weatherResult.reason.message : 'Historical weather service unavailable.';
+  const elevation = elevationResult.status === 'fulfilled' ? { metres: elevationResult.value.elevation?.[0], source: 'Copernicus DEM GLO-90 via Open-Meteo · approximately 90 m grid' } : undefined;
+  let groundwater: Record<string, unknown> = { status: 'No nearby well reading found', note: 'Public USGS well measurements are only available in the United States; any result describes a reporting well within the search area, not this exact parcel. Most countries require local well or borehole records.' };
+  if (lat >= 24 && lat <= 50 && lon >= -126 && lon <= -66) {
+    try {
+      const [w, s, e, n] = [lon - 0.25, lat - 0.25, lon + 0.25, lat + 0.25];
+      const url = new URL('https://api.waterdata.usgs.gov/ogcapi/v0/collections/field-measurements/items'); url.search = new URLSearchParams({ f: 'json', bbox: `${w},${s},${e},${n}`, parameter_code: '72019', limit: '100', sortby: '-time' }).toString();
+      const response = await fetch(url, { signal: AbortSignal.timeout(18000) }); if (!response.ok) throw new Error(`USGS well API returned ${response.status}`);
+      const body = await response.json() as { features?: Array<{ properties?: Record<string, unknown>; geometry?: { coordinates?: number[] } }> };
+      const wells = (body.features || []).map((f) => ({ properties: f.properties || {}, coordinates: f.geometry?.coordinates || [] })).filter((x) => Number.isFinite(Number(x.properties.value)) && x.coordinates.length >= 2).sort((a,b) => Math.hypot(a.coordinates[0]-lon,a.coordinates[1]-lat)-Math.hypot(b.coordinates[0]-lon,b.coordinates[1]-lat));
+      const nearest = wells[0]; if (nearest) groundwater = { status: 'Nearby measured well data found', value: Number(nearest.properties.value), unit: nearest.properties.unit_of_measure, date: nearest.properties.time, monitoringLocation: nearest.properties.monitoring_location_id, distanceKm: Number((Math.hypot((nearest.coordinates[0]-lon)*111*Math.cos(lat*Math.PI/180),(nearest.coordinates[1]-lat)*111)).toFixed(1)), source: 'USGS Water Data field measurements · parameter 72019 · depth to groundwater', note: 'This is a discrete result from the nearest returned USGS well within roughly 25 km, not the uploaded parcel. Check its date, well construction, and local hydrogeology before applying it.' };
+    } catch { groundwater = { status: 'USGS well service unavailable', note: 'No well reading is being inferred. Retry later or use local monitoring-well/borehole records.' }; }
+  }
+  res.json({ coordinates: { lat, lon }, soil, soilError, weather, weatherError,
+    elevation,
+    fertility: soil?.available ? { status: String((soil as { fertilityClass?: string }).fertilityClass || 'Soil property estimates available.'), classification: 'General screening from mapped pH and organic-carbon signals only; not a crop-specific or field-tested fertility verdict.' } : { status: 'Unavailable at this coordinate', classification: 'SoilGrids has no mapped values here. Fertility is not guessed from RGB pixels.' },
+    waterTable: groundwater });
+});
+
+app.get('/api/sources', (_req, res) => res.json({ sources: [
+  { id: 'planetary-computer', status: 'live', supports: ['Sentinel-2 NDVI', 'Sentinel-2 NDBI', 'Sentinel-2 true color', 'Landsat surface temperature', 'historical samples for trend prediction'] },
+  { id: 'esa-worldcover', status: 'live', supports: ['10 m land-cover classes for tree, grassland, built-up, bare land, and water'] },
+  { id: 'soilgrids', status: 'live', supports: ['modelled soil pH, organic carbon, nitrogen, clay, and sand when mapped values exist'] },
+  { id: 'open-meteo', status: 'live', supports: ['recent gridded weather and shallow soil moisture', 'Copernicus DEM elevation'] },
+  { id: 'usgs-water-data', status: 'partial', supports: ['discrete groundwater readings at reporting wells in the United States only'] },
+  { id: 'openstreetmap-nominatim', status: 'live', supports: ['worldwide place and coordinate search'] },
+  { id: 'openstreetmap-overpass', status: 'live', supports: ['mapped schools', 'hospitals', 'clinics', 'community-mapped administrative boundaries'] },
+  { id: 'nasa-appeears', status: 'not-configured', reason: 'Prediction and satellite layers use Planetary Computer directly; AppEEARS task processing is a future integration.' },
+  { id: 'google-earth-engine', status: 'credentials-required', reason: 'GEE service account and processing jobs are not configured.' },
+] }));
+
+app.post('/api/chat', async (req, res) => {
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  if (!apiKey) return res.status(503).json({ error: 'The NetraAI chatbot is not configured yet.', solution: 'Add a rotated OpenRouter key to OPENROUTER_API_KEY in the ignored .env file, then restart the server.' });
+  const messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-12) : [];
+  if (messages.length === 0 || messages.some((message: { role?: string; content?: string }) => !['user', 'assistant'].includes(String(message.role)) || typeof message.content !== 'string' || message.content.length > 2000)) {
+    return res.status(400).json({ error: 'Send up to 12 chat messages, each no longer than 2,000 characters.' });
+  }
+  const context = typeof req.body?.context === 'object' && req.body.context ? JSON.stringify(req.body.context).slice(0, 5000) : '{}';
+  try {
+    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST', headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'X-Title': 'NetraAI Urban Climate Assistant' },
+      body: JSON.stringify({ model: process.env.OPENROUTER_MODEL || 'openrouter/auto', temperature: 0.25, max_tokens: 650,
+        messages: [{ role: 'system', content: `You are the NetraAI assistant for satellite urban heat analysis. Explain NDVI, land-surface temperature, raster coverage, and the app’s outputs in clear language. Use the supplied live context only for location-specific claims. Do not invent measurements, public land ownership, planting suitability, or forecasts. Distinguish satellite land-surface temperature from air temperature. If data are missing, state why and suggest a practical next step. Context: ${context}` }, ...messages] }),
+      signal: AbortSignal.timeout(45000),
+    });
+    if (!response.ok) return res.status(502).json({ error: `OpenRouter returned ${response.status}.`, solution: response.status === 401 || response.status === 402 ? 'Check that the rotated key is valid and has available credits.' : 'Check the selected model or retry in a minute.' });
+    const body = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+    const answer = body.choices?.[0]?.message?.content;
+    if (!answer) return res.status(502).json({ error: 'The chatbot model returned no text. Try again.' });
+    res.json({ answer });
+  } catch (error) { fail(res, error); }
+});
+
+app.post('/api/plantation-suggestions', async (req, res) => {
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  if (!apiKey) return res.status(503).json({ error: 'OpenRouter is not configured for planting suggestions.', solution: 'Add a rotated key to OPENROUTER_API_KEY in the ignored .env file and restart the API server.' });
+  const bbox = readBox(req.body?.bbox);
+  if (!bbox) return res.status(400).json({ error: 'A valid city heat-map extent is required.' });
+  const zones = Array.isArray(req.body?.zones) ? req.body.zones.slice(0, 12).filter((zone: { lat?: number; lon?: number }) => Number.isFinite(zone?.lat) && Number.isFinite(zone?.lon) && Math.abs(zone.lat!) <= 90 && Math.abs(zone.lon!) <= 180) : [];
+  if (!zones.length) return res.status(400).json({ error: 'Heat-map cells are not available yet. Analyse a city first.' });
+  const zoneQueries = zones.map((zone: { lat: number; lon: number }) => `(way["highway"](around:350,${zone.lat},${zone.lon});way["area:highway"](around:350,${zone.lat},${zone.lon});way["landuse"="grass"](around:350,${zone.lat},${zone.lon});)`);
+  const roadQuery = `[out:json][timeout:25];${zoneQueries.join('')};out center tags;`;
+  let roadFeatures: Array<{ id: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }> = [];
+  let roadsNote = 'No OpenStreetMap roads or grassed median/verge features were returned near the selected heat cells.';
+  try {
+    let lastStatus = 0;
+    for (const endpoint of OVERPASS) {
+      const upstream = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'NetraAI/0.2 (urban climate research app)' }, body: new URLSearchParams({ data: roadQuery }), signal: AbortSignal.timeout(30000) });
+      if (!upstream.ok) { lastStatus = upstream.status; continue; }
+      const body = await upstream.json() as { elements?: Array<{ id: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }>; remark?: string };
+      if (body.remark) { lastStatus = 400; continue; }
+      roadFeatures = (body.elements || []).filter((item) => item.center && (item.tags?.highway || item.tags?.['area:highway'] || item.tags?.landuse === 'grass'));
+      roadsNote = `OpenStreetMap features queried within about 350 m of ${zones.length} selected hot- or open-land cell centres. This is a map-data search radius, not a verified planting setback.`;
+      break;
+    }
+    if (!roadFeatures.length && lastStatus) roadsNote = `OpenStreetMap road search returned ${lastStatus}; generate suggestions again later to retry.`;
+  } catch { roadsNote = 'OpenStreetMap could not be reached. Suggestions will use satellite and land-cover cells only.'; }
+  const uniqueRoads = [...new Map(roadFeatures.map((road) => [road.id, road])).values()];
+  const compactRoads = uniqueRoads.slice(0, 60).map((road) => ({ name: road.tags?.name || road.tags?.ref || 'Unnamed mapped feature', highway: road.tags?.highway, areaHighway: road.tags?.['area:highway'], landuse: road.tags?.landuse, access: road.tags?.access, lanes: road.tags?.lanes, center: road.center }));
+  const context = {
+    location: String(req.body?.location || 'Selected city').slice(0, 180),
+    heatSource: req.body?.heatSource,
+    vegetationSource: req.body?.vegetationSource,
+    landCoverSource: req.body?.landCoverSource,
+    thresholds: req.body?.thresholds,
+    zones: zones.map((zone: Record<string, unknown>) => ({ lat: zone.lat, lon: zone.lon, surfaceTemperatureC: zone.lstCelsius, ndvi: zone.ndvi, openGrassOrBarePct: zone.openLandPct, builtUpPixels: zone.builtPixels, plantationCandidate: zone.plantationCandidate })),
+    mappedRoads: compactRoads.slice(0, 24),
+    roadSearchNote: roadsNote,
+  };
+  try {
+    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST', headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'X-Title': 'NetraAI Heat Map Planting Suggestions' },
+      body: JSON.stringify({ model: process.env.OPENROUTER_MODEL || 'openrouter/auto', temperature: 0.2, max_tokens: 1800,
+        messages: [
+          { role: 'system', content: 'You are NetraAI’s urban heat and planting planner. Use only supplied satellite statistics, ESA land cover, and OpenStreetMap features. Reply in <=220 words with sections: Best open-land candidates; Roadside options; Checks before planting. Name mapped roads only when provided. If no hot cell has >=30% grass/bare land, state that imagery has no confirmed open-ground candidate and recommend a field survey. Road lines do not verify a safe verge or median. Discuss roadside/median planting only as conditional, with authority approval and checks for right-of-way, sightlines, utilities, root-space, drainage, pedestrians, and traffic safety. Never suggest planting in traveled lanes or motorway pavement. Do not claim ownership, safety, plantability, or cooling impact is proven. LST is daytime satellite land-surface temperature, not air temperature. State coverage uncertainty.' },
+          { role: 'user', content: `Create location-specific plantation suggestions from this live analysis JSON:\n${JSON.stringify(context).slice(0, 12000)}` },
+        ] }), signal: AbortSignal.timeout(45000),
+    });
+    if (!response.ok) return res.status(502).json({ error: `OpenRouter returned ${response.status}.`, solution: response.status === 401 || response.status === 402 ? 'Check that the rotated key is valid and has available credits.' : 'Check the selected model or retry in a minute.' });
+    const body = await response.json() as { choices?: Array<{ finish_reason?: string; message?: { content?: string | Array<{ type?: string; text?: string }>; refusal?: string } }>; error?: { message?: string; code?: number } };
+    const message = body.choices?.[0]?.message;
+    const answer = typeof message?.content === 'string' ? message.content : Array.isArray(message?.content) ? message.content.map((part) => part.text || '').join('\n').trim() : message?.refusal;
+    if (!answer) return res.status(502).json({ error: body.error?.message || `OpenRouter returned no suggestion text${body.choices?.[0]?.finish_reason ? ` (finish: ${body.choices[0].finish_reason})` : ''}.`, solution: 'Retry once or set OPENROUTER_MODEL to a chat model that returns text.' });
+    res.json({ answer, roadFeatureCount: compactRoads.length, roadFeatures: compactRoads.slice(0, 15), roadsNote, source: 'OpenRouter using NetraAI Landsat/Sentinel-2/ESA WorldCover analysis and OpenStreetMap road features' });
+  } catch (error) { fail(res, error); }
+});
+
+app.listen(port, () => console.log(`NetraAI API listening on ${port}`));

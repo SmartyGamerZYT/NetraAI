@@ -1,0 +1,90 @@
+{
+  "defaultCityId": "bengaluru",
+  "cities": [
+    {
+      "id": "bengaluru",
+      "name": "Bengaluru",
+      "state": "Karnataka",
+      "center": [77.5946, 12.9716],
+      "zoom": 11.5,
+      "bbox": [77.46, 12.83, 77.74, 13.12],
+      "osmAdminRelationId": 7902476,
+      "municipalGeoJsonUrls": [
+        "https://raw.githubusercontent.com/datameet/Municipal_Spatial_Data/master/Bangalore/BBMP_Wards_2022.geojson",
+        "https://raw.githubusercontent.com/datameet/Municipal_Spatial_Data/master/Bangalore/BBMP.geojson"
+      ],
+      "censusPopulationDensityPerKm2": 11800,
+      "informalSettlementSharePct": 14.2
+    },
+    {
+      "id": "pune",
+      "name": "Pune",
+      "state": "Maharashtra",
+      "center": [73.8567, 18.5204],
+      "zoom": 11.8,
+      "bbox": [73.75, 18.43, 73.96, 18.62],
+      "osmAdminRelationId": 1953953,
+      "municipalGeoJsonUrls": [
+        "https://raw.githubusercontent.com/datameet/Municipal_Spatial_Data/master/Pune/pune-electoral-wards.geojson"
+      ],
+      "censusPopulationDensityPerKm2": 9800,
+      "informalSettlementSharePct": 22.5
+    },
+    {
+      "id": "mumbai",
+      "name": "Mumbai",
+      "state": "Maharashtra",
+      "center": [72.8777, 19.076],
+      "zoom": 11.3,
+      "bbox": [72.77, 18.89, 72.99, 19.27],
+      "osmAdminRelationId": 1953944,
+      "municipalGeoJsonUrls": [
+        "https://raw.githubusercontent.com/datameet/Municipal_Spatial_Data/master/Mumbai/BMC_Wards.geojson"
+      ],
+      "censusPopulationDensityPerKm2": 21000,
+      "informalSettlementSharePct": 41.3
+    },
+    {
+      "id": "delhi",
+      "name": "Delhi",
+      "state": "NCT Delhi",
+      "center": [77.209, 28.6139],
+      "zoom": 11.2,
+      "bbox": [77.05, 28.48, 77.35, 28.78],
+      "osmAdminRelationId": 1942586,
+      "municipalGeoJsonUrls": [
+        "https://raw.githubusercontent.com/datameet/Municipal_Spatial_Data/master/Delhi/Delhi_Wards.geojson"
+      ],
+      "censusPopulationDensityPerKm2": 18500,
+      "informalSettlementSharePct": 28.4
+    },
+    {
+      "id": "hyderabad",
+      "name": "Hyderabad",
+      "state": "Telangana",
+      "center": [78.4867, 17.385],
+      "zoom": 11.5,
+      "bbox": [78.34, 17.28, 78.6, 17.52],
+      "osmAdminRelationId": 1958268,
+      "municipalGeoJsonUrls": [
+        "https://raw.githubusercontent.com/datameet/Municipal_Spatial_Data/master/Hyderabad/GHMC_Wards.geojson"
+      ],
+      "censusPopulationDensityPerKm2": 15200,
+      "informalSettlementSharePct": 24.8
+    },
+    {
+      "id": "chennai",
+      "name": "Chennai",
+      "state": "Tamil Nadu",
+      "center": [80.2707, 13.0827],
+      "zoom": 11.5,
+      "bbox": [80.15, 12.92, 80.32, 13.22],
+      "osmAdminRelationId": 1958262,
+      "municipalGeoJsonUrls": [
+        "https://raw.githubusercontent.com/datameet/Municipal_Spatial_Data/master/Chennai/Chennai_Wards.geojson"
+      ],
+      "censusPopulationDensityPerKm2": 26500,
+      "informalSettlementSharePct": 28.9
+    }
+  ]
+}

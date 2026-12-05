@@ -1,0 +1,8 @@
+Provider references (credentials are stored in the local .env file):
+
+Planetary Computer STAC API: https://planetarycomputer.microsoft.com/api/stac/v1
+OpenStreetMap data: https://www.openstreetmap.org/
+NASA AppEEARS: https://appeears.earthdatacloud.nasa.gov/
+Google Earth Engine: https://earthengine.google.com/
+
+Do not put access tokens in this document or commit them to source control.
