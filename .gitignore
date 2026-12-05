@@ -1,5 +1,6 @@
 node_modules/
 dist/
+api/server-bundle.js
 .env
 .env.local
 server/data/cache/

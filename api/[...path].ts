@@ -1,3 +1,3 @@
-import app from '../server/index.ts';
+import app from './server-bundle.js';
 
 export default app;
