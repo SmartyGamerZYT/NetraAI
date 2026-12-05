@@ -1,8 +1,20 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
-    "api/[...path].ts": {
+    "api/[path].ts": {
       "maxDuration": 60
+    },
+    "api/org/**/*.ts": {
+      "maxDuration": 60
+    },
+    "api/sites/**/*.ts": {
+      "maxDuration": 60
+    },
+    "api/organizations/**/*.ts": {
+      "maxDuration": 20
+    },
+    "api/plantation-gallery/**/*.ts": {
+      "maxDuration": 15
     },
     "api/locations/*.ts": {
       "maxDuration": 15
