@@ -4,6 +4,7 @@ import cors from 'cors';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import citiesConfig from '../config/cities.config.json';
+import { countryNames as fallbackCountries } from '../config/countries.ts';
 
 const app = express();
 const port = Number(process.env.PORT || 3001);
@@ -73,10 +74,11 @@ app.get('/api/locations/countries', async (_req, res) => {
       const response = await fetch('https://countriesnow.space/api/v0.1/countries', { signal: AbortSignal.timeout(15000) });
       if (!response.ok) throw new Error(`Country list provider returned ${response.status}`);
       const body = await response.json() as { data?: Array<{ country?: string }> };
-      return (body.data || []).map((row) => row.country).filter(Boolean).sort();
+      const names = (body.data || []).map((row) => row.country).filter((name): name is string => Boolean(name)).sort();
+      return names.length ? names : fallbackCountries;
     });
     res.set('Cache-Control', 'public, max-age=86400').json({ countries: data });
-  } catch (error) { fail(res, error); }
+  } catch { res.set('Cache-Control', 'public, max-age=86400').json({ countries: fallbackCountries }); }
 });
 
 app.get('/api/locations/states', async (req, res) => {
