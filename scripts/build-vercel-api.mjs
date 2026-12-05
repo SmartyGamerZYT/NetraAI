@@ -2,7 +2,7 @@ import { build } from 'esbuild';
 
 await build({
   entryPoints: ['server/index.ts'],
-  outfile: 'api/server-bundle.js',
+  outfile: 'server/server-bundle.js',
   bundle: true,
   platform: 'node',
   format: 'esm',

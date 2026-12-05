@@ -1,5 +1,6 @@
 node_modules/
 dist/
+server/server-bundle.js
 api/server-bundle.js
 .env
 .env.local

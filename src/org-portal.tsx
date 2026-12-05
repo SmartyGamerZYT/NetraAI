@@ -15,7 +15,7 @@ type ApiError = { error?: string; message?: string };
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { ...init, credentials: 'include' });
   let body: T & ApiError;
-  try { body = await response.json() as T & ApiError; } catch { throw new Error(response.status===404?'Vercel did not route this organization endpoint to the API function. Deploy the latest code with the nested api/org route files.':`The organization service returned an unreadable response (${response.status}).`); }
+  try { body = await response.json() as T & ApiError; } catch { throw new Error(response.status===404?'Vercel did not route this organization endpoint to the API function. Deploy the latest code with api/index.ts and the API rewrite.':`The organization service returned an unreadable response (${response.status}).`); }
   if (!response.ok) throw new Error(body.error || `Request failed (${response.status}).`);
   return body;
 }
