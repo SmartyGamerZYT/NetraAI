@@ -804,5 +804,7 @@ app.post('/api/plantation-suggestions', async (req, res) => {
   } catch (error) { fail(res, error); }
 });
 
-app.listen(port, () => console.log(`NetraAI API listening on ${port}`));
+if (process.env.VERCEL !== '1') app.listen(port, () => console.log(`NetraAI API listening on ${port}`));
+
+export default app;
 
