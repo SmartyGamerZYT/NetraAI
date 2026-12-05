@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import citiesConfig from '../config/cities.config.json';
 
 const app = express();
@@ -804,7 +806,9 @@ app.post('/api/plantation-suggestions', async (req, res) => {
   } catch (error) { fail(res, error); }
 });
 
-if (process.env.VERCEL !== '1') app.listen(port, () => console.log(`NetraAI API listening on ${port}`));
+const currentModulePath = fileURLToPath(import.meta.url);
+const invokedScriptPath = process.argv[1] ? resolve(process.argv[1]) : '';
+if (invokedScriptPath === currentModulePath) app.listen(port, () => console.log(`NetraAI API listening on ${port}`));
 
 export default app;
 
