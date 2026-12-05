@@ -650,6 +650,7 @@ app.post('/api/plantation-suggestions', async (req, res) => {
   const sites = [...siteCandidates, ...roadSites];
   const coolingScenario = { available: Boolean(coolingRange), sampleCount: usableZones.length, ndviSlopeCelsius, note: coolingRange ? `Local cross-cell association from ${usableZones.length} paired heat/NDVI cells; scenario assumes NDVI rises by 0.10–0.20 after canopy establishment. It is an indicative association, not a causal or validated forecast.` : `A local planting-temperature scenario is unavailable: ${usableZones.length} paired heat/NDVI cells or a cooling association were not sufficient.` };
   let waterAvailability: { recentRainfallMm?: number; recentSoilMoisture?: number; source: string } = { source: 'Recent water availability API data unavailable; use local rainfall, soil moisture, and irrigation checks.' };
+  let climateProfile: { period: string; meanAnnualRainfallMm?: number; meanDailyHighCelsius?: number; meanDailyLowCelsius?: number; daysAbove35CPerYear?: number; monthlyRainfallMm?: number[]; source: string } = { period: 'Climate normals unavailable', source: 'Open-Meteo historical archive was unavailable; do not infer long-term climate from recent rainfall alone.' };
   const requestedCoordinates = Array.isArray(req.body?.coordinates) && req.body.coordinates.length === 2 ? req.body.coordinates.map(Number) : undefined;
   if (requestedCoordinates?.every(Number.isFinite) && Math.abs(requestedCoordinates[0]) <= 90 && Math.abs(requestedCoordinates[1]) <= 180) {
     try {
@@ -663,6 +664,23 @@ app.post('/api/plantation-suggestions', async (req, res) => {
         waterAvailability = { recentRainfallMm: rain, recentSoilMoisture: moisture, source: 'Open-Meteo recent precipitation and modelled 0–7 cm soil moisture; neither verifies irrigation or groundwater access.' };
       }
     } catch { /* The recommendations still work with the other live data. */ }
+    try {
+      const endYear = new Date().getUTCFullYear() - 1;
+      const startYear = endYear - 4;
+      const url = new URL('https://archive-api.open-meteo.com/v1/archive');
+      url.search = new URLSearchParams({ latitude: String(requestedCoordinates[0]), longitude: String(requestedCoordinates[1]), start_date: `${startYear}-01-01`, end_date: `${endYear}-12-31`, daily: 'temperature_2m_max,temperature_2m_min,precipitation_sum', timezone: 'UTC' }).toString();
+      const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      if (response.ok) {
+        const data = await response.json() as { daily?: { time?: string[]; temperature_2m_max?: Array<number | null>; temperature_2m_min?: Array<number | null>; precipitation_sum?: Array<number | null> } };
+        const daily = data.daily;
+        const highs = daily?.temperature_2m_max || [], lows = daily?.temperature_2m_min || [], rain = daily?.precipitation_sum || [], dates = daily?.time || [];
+        const mean = (values: Array<number | null>) => { const valid = values.filter((value): value is number => Number.isFinite(value)); return valid.length ? valid.reduce((sum, value) => sum + value, 0) / valid.length : undefined; };
+        const annualRain = new Map<number, number>(); const monthRain = Array.from({ length: 12 }, () => ({ sum: 0, count: 0 }));
+        rain.forEach((value, index) => { if (!Number.isFinite(value)) return; const date = dates[index] || ''; const year = Number(date.slice(0, 4)); const month = Number(date.slice(5, 7)) - 1; annualRain.set(year, (annualRain.get(year) || 0) + Number(value)); if (month >= 0 && month < 12) { monthRain[month].sum += Number(value); monthRain[month].count++; } });
+        const annualValues = [...annualRain.values()];
+        climateProfile = { period: `${startYear}–${endYear}`, meanAnnualRainfallMm: annualValues.length ? annualValues.reduce((sum, value) => sum + value, 0) / annualValues.length : undefined, meanDailyHighCelsius: mean(highs), meanDailyLowCelsius: mean(lows), daysAbove35CPerYear: highs.length ? highs.filter((value): value is number => value !== null && Number.isFinite(value) && value > 35).length / Math.max(1, endYear - startYear + 1) : undefined, monthlyRainfallMm: monthRain.map((month) => month.count ? month.sum / Math.max(1, endYear - startYear + 1) : 0), source: 'Open-Meteo Archive API daily observations at the selected coordinates; five completed calendar years, monthly values are mean monthly totals.' };
+      }
+    } catch { /* Recent water data and satellite context remain available. */ }
   }
   const context = {
     location: String(req.body?.location || 'Selected city').slice(0, 180),
@@ -675,6 +693,7 @@ app.post('/api/plantation-suggestions', async (req, res) => {
     roadSearchNote: roadsNote,
     localPlantingCoolingScenario: coolingScenario,
     waterAvailability,
+    climateProfile,
     suggestedLocations: sites.map((site: { kind: string; name: string; lat: number; lon: number; lstCelsius?: number; ndvi?: number; openLandPct?: number; roadType?: string; reason: string }) => ({ ...site, coolingRangeCelsius: coolingRange })),
   };
   try {
@@ -682,7 +701,7 @@ app.post('/api/plantation-suggestions', async (req, res) => {
       method: 'POST', headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'X-Title': 'NetraAI Heat Map Planting Suggestions' },
       body: JSON.stringify({ model: process.env.OPENROUTER_MODEL || 'openrouter/auto', temperature: 0.2, max_tokens: 1800,
         messages: [
-          { role: 'system', content: 'You are NetraAI’s urban heat and planting planner. Use only supplied satellite statistics, ESA land cover, and OpenStreetMap features. Reply in <=260 words with sections: Best open-land candidates; Roadside options; Plant choices by heat and water; Checks before planting. Provide up to 8 distinct candidate coordinates referenced by the supplied suggestedLocations. Recommend 3 locally native tree/shrub species appropriate to the supplied heat and water context only when you can do so confidently; otherwise give plant traits and ask for a local native-plant nursery check. Explain water needs and heat tolerance for each. If no hot cell has >=30% grass/bare land, state imagery lacks a confirmed open-ground candidate and recommend field survey. Road lines do not verify a safe verge or median. Discuss roadside/median planting only conditionally, with authority approval and checks for right-of-way, sightlines, utilities, root-space, drainage, pedestrians, and traffic safety. Never suggest planting in traveled lanes or motorway pavement. Do not claim ownership, safety, plantability, or cooling impact is proven. LST is daytime satellite land-surface temperature, not air temperature. Describe the local NDVI-based cooling scenario as uncertain association, not a validated causal forecast. State coverage uncertainty.' },
+          { role: 'system', content: 'You are NetraAI’s location-specific urban planting planner. Reply in <=260 words with sections: Hot/open sites; Species shortlist; Roadside options; Checks. You MUST give three concrete tree or large shrub options with common and scientific names, ranked for the selected coordinates. Base the fit on the supplied five-year temperature and rainfall profile, rainfall seasonality, recent rainfall, modelled shallow soil moisture, satellite daytime land-surface temperature, NDVI, open-land cover, and any soil/elevation data supplied. Never answer only “ask a nursery” or replace species names with generic traits. Prefer species native to or documented in the nearest ecological region; state nativeness confidence and mark uncertain choices as regionally suitable candidates requiring local native-status verification. For each species explain heat fit, drought and mature water needs, establishment watering, mature height/spread, root/utility or pavement cautions, and why it fits or does not fit this exact climate. If local climate or soil inputs are missing, name the species shortlist anyway, say which factor is unverified, and lower confidence. Recent rainfall is not irrigation access; modelled 0–7 cm soil moisture is not groundwater or root-zone water. Do not describe either as verified water availability. Give up to 8 distinct open-land candidate coordinates from suggestedLocations. If no hot cell has >=30% grass/bare land, say imagery did not confirm a sufficiently open site. Road lines do not verify a safe verge or median. Discuss roadside planting only conditionally, with authority approval and checks for right-of-way, sightlines, utilities, root-space, drainage, pedestrians, and traffic safety. Never suggest planting in traveled lanes or motorway pavement. Do not claim ownership, safety, plantability, or cooling impact is proven. LST is daytime satellite land-surface temperature, not air temperature. Describe any local NDVI-based cooling scenario as uncertain association, not a validated causal forecast. State coverage uncertainty.' },
           { role: 'user', content: `Create location-specific plantation suggestions from this live analysis JSON:\n${JSON.stringify(context).slice(0, 12000)}` },
         ] }), signal: AbortSignal.timeout(45000),
     });

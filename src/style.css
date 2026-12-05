@@ -22,7 +22,8 @@
 
 /* View-specific panels and responsive mobile navigation */
 .workspace.single-sidebar{grid-template-columns:258px minmax(0,1fr)}
-.map-heading p,.snapshot-note,.prediction-footnote,.prediction-sidebar p,.selector-panel .small-help,.land-page .prediction-title p,.chart-head p,.integrity-note,.recommend-card{display:none!important}
+.snapshot-note,.prediction-footnote,.prediction-sidebar p,.selector-panel .small-help,.land-page .prediction-title p,.chart-head p,.integrity-note,.recommend-card{display:none!important}
+.map-heading p{display:block!important;font:9px 'DM Mono',monospace;color:#74838c;margin:3px 0 0;white-space:nowrap}
 .heat-summary .planting-recommendation,.heat-summary>small{display:none}
 .insights-header .eyebrow{display:none}
 @media(max-width:1060px){.workspace.single-sidebar{grid-template-columns:235px minmax(0,1fr)}.workspace.with-insights{grid-template-columns:235px minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}.workspace.with-insights .insights{display:block;grid-column:1/-1;max-height:36vh;overflow:auto}.workspace.single-sidebar .insights{display:none}}
@@ -42,7 +43,7 @@
  .layer-list{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}.layer-list::-webkit-scrollbar{display:none}
  .layer-choice{flex:0 0 auto;width:auto;min-height:36px;padding:0 8px;gap:6px;font-size:10px}.layer-symbol{width:23px;height:23px;border-radius:6px}.layer-choice .radio{display:none}
  .map-stage{min-height:420px}
- .map-heading{top:9px;left:9px;padding:8px 10px;min-width:0;max-width:calc(100% - 65px)}.map-heading h1{font-size:14px;margin:0}
+ .map-heading{top:9px;left:9px;padding:8px 10px;min-width:0;max-width:calc(100% - 65px)}.map-heading h1{font-size:14px;margin:0}.map-heading p{font-size:8px}
  .map-controls{top:9px;right:9px}.map-control{width:32px;height:32px}
  .legend-card{left:9px;bottom:17px;width:190px;padding:9px}.map-attribution{max-width:70%;font-size:7px}
  .prediction-page{padding:18px 13px}.prediction-title h1{font-size:21px}.forecast-metrics{gap:8px;margin-top:14px}.forecast-metrics article{min-width:0}.forecast-metrics article>span{font-size:7px}.forecast-metrics strong{font-size:15px}.chart-card{margin-top:8px;padding:12px 0}.chart-head{display:flex;flex-wrap:wrap}.forecast-legend{margin:0 0 0 auto}.chart-controls{display:flex;flex-wrap:wrap;gap:8px}.chart-controls label{min-width:calc(50% - 6px)}.prediction-chart{min-height:145px}
